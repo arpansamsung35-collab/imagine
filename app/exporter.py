@@ -287,9 +287,9 @@ def _assemble_edited_video(
         def _build_seg_cmd(active_gpu: dict[str, Any]) -> list[str]:
             v_enc = _fast_segment_encoder_args(active_gpu, ultrafast=ultrafast)
             if has_speed:
-                cmd = ["-ss", f"{(src_offset + s_t):.3f}", "-t", f"{src_dur:.3f}", "-i", str(source_video), "-vf", vf, *v_enc]
+                cmd = ["-noautorotate", "-ss", f"{(src_offset + s_t):.3f}", "-t", f"{src_dur:.3f}", "-i", str(source_video), "-vf", vf, *v_enc]
             else:
-                cmd = ["-ss", f"{(src_offset + s_t):.3f}", "-i", str(source_video), "-t", f"{src_dur:.3f}", "-vf", vf, *v_enc]
+                cmd = ["-noautorotate", "-ss", f"{(src_offset + s_t):.3f}", "-i", str(source_video), "-t", f"{src_dur:.3f}", "-vf", vf, *v_enc]
             if has_audio:
                 cmd.extend(["-map", "0:v:0"])
                 for k in range(n_astreams):

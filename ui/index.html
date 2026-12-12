@@ -4393,14 +4393,30 @@
       document.getElementById('btnExportAll').disabled = state.exportBusy || n === 0;
     }
 
+    function cssPreviewRotationDeg(clip) {
+      const deg = Number(clip?.rotationDeg || 0) % 360;
+      const pv = document.getElementById('previewVideo');
+      if (!clip || !deg) return 0;
+      if (state.previewSource === 'edited' && pv && pv.getAttribute('data-preview-kind') === 'edited') return 0;
+      const codedW = Number(clip.meta?.width || 0);
+      const codedH = Number(clip.meta?.height || 0);
+      const vw = Number(pv?.videoWidth || 0);
+      const vh = Number(pv?.videoHeight || 0);
+      if ((deg === 90 || deg === 270) && vw && vh && codedW && codedH && vw === codedH && vh === codedW) {
+        return 0;
+      }
+      return deg;
+    }
+
     function applyPreviewRotation() {
       const clip = activeClip();
-      const deg = Number(clip?.rotationDeg || 0) % 360;
+      const stored = Number(clip?.rotationDeg || 0) % 360;
+      const deg = cssPreviewRotationDeg(clip);
       const rotTxt = document.getElementById('rotateDegText');
-      if (rotTxt) rotTxt.textContent = `${deg}°`;
+      if (rotTxt) rotTxt.textContent = `${stored}°`;
       else {
         const btn = document.getElementById('btnRotateVideo');
-        if (btn) btn.textContent = `${deg}°`;
+        if (btn) btn.textContent = `${stored}°`;
       }
 
       const fr = document.getElementById('previewFrame');
@@ -4780,7 +4796,7 @@
           }
         }
         setImportProgress(true, 100, 'Ready!');
-        data.rotationDeg = preservedRot;
+        data.rotationDeg = samePrev ? preservedRot : (Number(data.meta?.rotation_deg || 0) % 360);
         data.colorGrade = preservedCg ? { ...preservedCg } : defaultColorGrade();
         data.previewUrl = null;
         if (state.trimMode === 'interview') {
@@ -4859,6 +4875,7 @@
         rafId: null,
         resolver: null,
         confirmedItems: [],
+        rotationDeg: 0,
       };
 
       const fmtTc = (s, useHours = false) => {
@@ -4881,6 +4898,41 @@
         if (parts.length === 2) return parts[0] * 60 + parts[1];
         if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
         return null;
+      };
+
+      const applyPreTrimRotation = () => {
+        const deg = Number(pState.rotationDeg || 0) % 360;
+        const stage = vid?.parentElement;
+        if (!vid) return;
+        vid.style.position = 'absolute';
+        vid.style.objectFit = 'contain';
+        if (!deg) {
+          vid.style.width = '100%';
+          vid.style.height = '100%';
+          vid.style.left = '0';
+          vid.style.top = '0';
+          vid.style.transform = '';
+          return;
+        }
+        const cw = stage?.clientWidth || 640;
+        const ch = stage?.clientHeight || 256;
+        if (deg === 180) {
+          vid.style.width = '100%';
+          vid.style.height = '100%';
+          vid.style.left = '50%';
+          vid.style.top = '50%';
+          vid.style.transform = 'translate(-50%, -50%) rotate(180deg)';
+        } else {
+          vid.style.width = `${ch}px`;
+          vid.style.height = `${cw}px`;
+          vid.style.left = '50%';
+          vid.style.top = '50%';
+          vid.style.transform = `translate(-50%, -50%) rotate(${deg}deg)`;
+        }
+        const frm = document.getElementById('preTrimFrameImg');
+        if (frm && !frm.classList.contains('hidden')) {
+          frm.style.transform = '';
+        }
       };
 
       const setPlayLabel = (isOn) => {
@@ -5019,6 +5071,8 @@
         pState.outSec = dur;
         pState.curSec = 0;
         pState.webPlayable = probe ? (probe.web_playable !== false) : true;
+        pState.rotationDeg = Number(probe?.rotation_deg || 0) % 360;
+        applyPreTrimRotation();
 
         if (metaBadgeEl) {
           const resTxt = probe ? `${probe.width || '?'}×${probe.height || '?'} · ${Math.round(Number(probe.fps || 30))}fps` : 'Video';
@@ -5091,6 +5145,7 @@
         });
       }
 
+      vid?.addEventListener('loadedmetadata', applyPreTrimRotation);
       btnPlay?.addEventListener('click', togglePlay);
       btnLoop?.addEventListener('click', () => { pState.loopSel = !pState.loopSel; syncUi(false); });
       document.getElementById('btnPreTrimBack1m')?.addEventListener('click', () => seekTo(pState.curSec - 30));
@@ -6133,7 +6188,10 @@
     }
 
     if (previewVid) {
-      previewVid.addEventListener('loadedmetadata', () => updateVideoProgressUi());
+      previewVid.addEventListener('loadedmetadata', () => {
+        updateVideoProgressUi();
+        applyPreviewRotation();
+      });
       previewVid.addEventListener('seeked', () => updateVideoProgressUi());
       previewVid.addEventListener('play', () => {
         if (rafTimerId) cancelAnimationFrame(rafTimerId);

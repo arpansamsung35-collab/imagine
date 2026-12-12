@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from app.analyzer import analyze_clip, probe_clip
+from app.analyzer import analyze_clip, probe_clip, rotation_filter_prefix
 from app.bgm_assets import ensure_built_in_audio
 from app.bgm_library import cache_online_bgm, search_online_bgm
 from app.exporter import render_preview_draft, run_export_pipeline
@@ -595,13 +595,15 @@ def api_clip_frame(path: str, t: float = 0.0, w: int = 480):
     thumbs_dir = get_work_dir() / "thumbs"
     thumbs_dir.mkdir(parents=True, exist_ok=True)
     st = p.stat()
-    key = abs(hash((str(p), st.st_mtime_ns, st.st_size, round(t_sec, 1), width_px))) % (10**11)
+    rot = int((probe_clip(p).get("rotation_deg") or 0) % 360)
+    key = abs(hash((str(p), st.st_mtime_ns, st.st_size, round(t_sec, 1), width_px, rot))) % (10**11)
     frame_path = thumbs_dir / f"frm_{key}.jpg"
     if not frame_path.is_file() or frame_path.stat().st_size < 256:
         ffmpeg = resolve_binary("ffmpeg")
+        vf = f"{rotation_filter_prefix(rot)}scale='min({width_px},iw)':-2"
         for seek_arg in (f"{t_sec:.2f}", "0.0"):
             subprocess.run(
-                [ffmpeg, "-y", "-v", "error", "-ss", seek_arg, "-i", str(p), "-frames:v", "1", "-vf", f"scale='min({width_px},iw)':-2", "-q:v", "4", str(frame_path)],
+                [ffmpeg, "-y", "-v", "error", "-noautorotate", "-ss", seek_arg, "-i", str(p), "-frames:v", "1", "-vf", vf, "-q:v", "4", str(frame_path)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -624,13 +626,15 @@ def api_clip_thumb(path: str, t: float = 0.5):
     thumbs_dir = get_work_dir() / "thumbs"
     thumbs_dir.mkdir(parents=True, exist_ok=True)
     st = p.stat()
-    key = abs(hash((str(p), st.st_mtime_ns, st.st_size, round(seek_val, 2)))) % (10**11)
+    rot = int((probe_clip(p).get("rotation_deg") or 0) % 360)
+    key = abs(hash((str(p), st.st_mtime_ns, st.st_size, round(seek_val, 2), rot))) % (10**11)
     thumb_path = thumbs_dir / f"thumb_{key}.jpg"
     if not thumb_path.is_file() or thumb_path.stat().st_size < 256:
         ffmpeg = resolve_binary("ffmpeg")
+        vf = f"{rotation_filter_prefix(rot)}scale=240:-2"
         for seek_t in (f"{seek_val:.2f}", "0.0"):
             subprocess.run(
-                [ffmpeg, "-y", "-v", "error", "-ss", seek_t, "-i", str(p), "-frames:v", "1", "-vf", "scale=240:-2", "-q:v", "4", str(thumb_path)],
+                [ffmpeg, "-y", "-v", "error", "-noautorotate", "-ss", seek_t, "-i", str(p), "-frames:v", "1", "-vf", vf, "-q:v", "4", str(thumb_path)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),

@@ -28,6 +28,233 @@ from app.subtitles import detect_filler_ranges
 _ANALYZER_LOCK = threading.Lock()
 _PROBE_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
 _FACE_CASCADE_CACHE: Any = False  # False = uninitialized, None = unavailable
+_YUNET_CACHE: Any = False
+
+
+def rotation_filter_prefix(deg: int) -> str:
+    """FFmpeg filter prefix to apply storage-pixel rotation (90 CW / 180 / 270 CW)."""
+    d = int(deg or 0) % 360
+    if d == 90:
+        return "transpose=1,"
+    if d == 180:
+        return "transpose=2,transpose=2,"
+    if d == 270:
+        return "transpose=2,"
+    return ""
+
+
+def _tag_rotate_cw(raw: Any) -> int:
+    """Legacy tags.rotate is clockwise degrees to apply for display."""
+    if raw is None:
+        return 0
+    try:
+        d = int(round(float(str(raw).strip().replace("°", "")))) % 360
+    except Exception:
+        return 0
+    return d if d in (90, 180, 270) else 0
+
+
+def _matrix_rotate_cw(raw: Any) -> int:
+    """ffprobe display-matrix rotation is counterclockwise; bake-in transpose is clockwise."""
+    if raw is None:
+        return 0
+    try:
+        d = int(round(-float(str(raw).strip().replace("°", "")))) % 360
+    except Exception:
+        return 0
+    return d if d in (90, 180, 270) else 0
+
+
+def _stream_rotation_deg(v_stream: dict[str, Any], fmt: dict[str, Any] | None = None) -> int:
+    """Read rotate tags or display-matrix rotation from stream + container, any camera/phone."""
+    for blob in (v_stream.get("tags") or {}, (fmt or {}).get("tags") or {}):
+        for key in ("rotate", "ROTATE", "rotation", "Rotation"):
+            d = _tag_rotate_cw(blob.get(key))
+            if d:
+                return d
+    for sd in v_stream.get("side_data_list") or []:
+        sd_type = str(sd.get("side_data_type") or "").lower()
+        if "rotation" not in sd and "display" not in sd_type and "matrix" not in sd_type:
+            continue
+        d = _matrix_rotate_cw(sd.get("rotation"))
+        if d:
+            return d
+    return 0
+
+
+def _grab_unrotated_bgr(video_path: Path, t_sec: float, width: int = 320) -> np.ndarray | None:
+    """Grab one JPEG frame without applying container autorotate."""
+    try:
+        ffmpeg = resolve_binary("ffmpeg")
+    except FileNotFoundError:
+        return None
+    cmd = [
+        ffmpeg, "-hide_banner", "-v", "error", "-noautorotate",
+        "-ss", f"{max(0.0, float(t_sec)):.3f}", "-i", str(video_path),
+        "-frames:v", "1", "-vf", f"scale={int(width)}:-2:flags=area",
+        "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=8,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception:
+        return None
+    if not proc.stdout:
+        return None
+    arr = np.frombuffer(proc.stdout, dtype=np.uint8)
+    if arr.size < 32:
+        return None
+    return cv2.imdecode(arr, cv2.IMREAD_COLOR)
+
+
+def _get_yunet():
+    """Cached OpenCV YuNet detector — orientation-sensitive (OpenCV 5 dropped Haar)."""
+    global _YUNET_CACHE
+    with _ANALYZER_LOCK:
+        if _YUNET_CACHE is not False:
+            return _YUNET_CACHE
+        create = getattr(cv2, "FaceDetectorYN_create", None)
+        model = get_bundle_root() / "assets" / "models" / "face_detection_yunet_2023mar.onnx"
+        if create is None or not model.is_file():
+            _YUNET_CACHE = None
+            return None
+        try:
+            _YUNET_CACHE = create(str(model), "", (320, 320), 0.65, 0.3, 5000)
+        except Exception:
+            _YUNET_CACHE = None
+        return _YUNET_CACHE
+
+
+def _yunet_upright_score(bgr: np.ndarray) -> float:
+    yn = _get_yunet()
+    if yn is None or bgr is None or bgr.size == 0:
+        return 0.0
+    h, w = bgr.shape[:2]
+    try:
+        with _ANALYZER_LOCK:
+            yn.setInputSize((int(w), int(h)))
+            _retval, faces = yn.detect(bgr)
+    except Exception:
+        return 0.0
+    if faces is None or len(faces) == 0:
+        return 0.0
+    score = 0.0
+    for face in faces:
+        conf = float(face[14]) if len(face) > 14 else 0.5
+        eye_y = (float(face[5]) + float(face[7])) * 0.5
+        mouth_y = (float(face[11]) + float(face[13])) * 0.5
+        upright = 1.35 if mouth_y >= eye_y + 1.5 else 0.25
+        cy = (float(face[1]) + float(face[3]) * 0.4) / float(max(1, h))
+        topish = 1.12 if cy < 0.66 else 0.82
+        score += max(0.0, conf) * upright * topish
+    return score
+
+
+def _orientation_face_score(bgr: np.ndarray) -> float:
+    if bgr is None or bgr.size == 0:
+        return 0.0
+    if _get_yunet() is not None:
+        return _yunet_upright_score(bgr)
+    faces = detect_faces_bgr(bgr)
+    if faces:
+        score = 0.0
+        for face in faces:
+            upright = 1.15 if float(face.get("h") or 0) >= float(face.get("w") or 0) * 0.9 else 0.55
+            score += float(face.get("score") or 0.45) * upright
+        return score
+    detector = _get_face_cascade()
+    if detector is None:
+        return 0.0
+    try:
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        found = detector.detectMultiScale(gray, scaleFactor=1.12, minNeighbors=4, minSize=(22, 22))
+    except Exception:
+        return 0.0
+    score = 0.0
+    h0, w0 = bgr.shape[:2]
+    for _fx, _fy, fw, fh in found:
+        upright = 1.2 if fh >= fw * 0.85 else 0.65
+        score += upright * (fw * fh) / float(max(1, w0 * h0))
+    return score
+
+
+def _upright_structure_score(bgr: np.ndarray) -> float:
+    """Cheap gravity/structure vote for clips with no faces (streets, stages, rooms)."""
+    if bgr is None or bgr.size == 0:
+        return 0.0
+    try:
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    except Exception:
+        return 0.0
+    h, w = gray.shape[:2]
+    if h < 24 or w < 24:
+        return 0.0
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    v_energy = float(np.mean(np.abs(gx)))
+    h_energy = float(np.mean(np.abs(gy)))
+    axis = (v_energy - h_energy) / (v_energy + h_energy + 1e-6)
+    top = gray[: max(1, h // 3)]
+    bot = gray[h - max(1, h // 3) :]
+    top_std = float(np.std(top))
+    bot_std = float(np.std(bot))
+    gravity = (bot_std - top_std) / (bot_std + top_std + 1e-6)
+    return float(axis + 0.4 * gravity)
+
+
+def _orientation_content_score(bgr: np.ndarray) -> tuple[float, float]:
+    """Return (face_score, combined_score) for one candidate orientation."""
+    face = _orientation_face_score(bgr)
+    struct = _upright_structure_score(bgr)
+    if face >= 0.35:
+        return face, face * 3.0 + struct * 0.2
+    return face, struct
+
+
+def _infer_content_rotation(video_path: Path, duration: float, source_start: float = 0.0) -> int:
+    """Pick 0/90/180/270 from faces when possible, else a cautious structure vote."""
+    s0 = max(0.0, float(source_start or 0.0))
+    times = [s0 + max(0.4, duration * f) for f in (0.16, 0.38, 0.62, 0.84)]
+    face_tot = {0: 0.0, 90: 0.0, 180: 0.0, 270: 0.0}
+    comb_tot = {0: 0.0, 90: 0.0, 180: 0.0, 270: 0.0}
+    grabbed = 0
+    for t_sec in times:
+        frame = _grab_unrotated_bgr(video_path, t_sec, 480)
+        if frame is None:
+            continue
+        grabbed += 1
+        variants = {
+            0: frame,
+            90: cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE),
+            180: cv2.rotate(frame, cv2.ROTATE_180),
+            270: cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE),
+        }
+        for deg, img in variants.items():
+            face_s, comb_s = _orientation_content_score(img)
+            face_tot[deg] += face_s
+            comb_tot[deg] += comb_s
+    if grabbed == 0:
+        return 0
+    face_rank = sorted(face_tot.items(), key=lambda kv: kv[1], reverse=True)
+    face_best, face_s = face_rank[0]
+    face_second = face_rank[1][1] if len(face_rank) > 1 else 0.0
+    if face_best != 0 and face_s >= 0.85 and face_s >= max(0.2, face_second) * 1.22:
+        return int(face_best)
+    comb_rank = sorted(comb_tot.items(), key=lambda kv: kv[1], reverse=True)
+    best_deg, best_s = comb_rank[0]
+    second_s = comb_rank[1][1] if len(comb_rank) > 1 else 0.0
+    zero_s = comb_tot.get(0, 0.0)
+    # 180 without faces is almost always a false positive (gameplay, HUDs, skies).
+    if best_deg == 180:
+        return 0
+    if best_deg in (90, 270) and best_s >= zero_s + 0.18 and best_s >= max(0.08, second_s) * 1.35:
+        return int(best_deg)
+    return 0
 
 
 def _get_face_cascade():
@@ -592,7 +819,12 @@ def probe_clip(video_path: Path) -> dict[str, Any]:
             if len(a_streams) >= 2
             else ("Single Audio Track" if len(a_streams) == 1 else "No Audio Track")
         ),
+        "rotation_deg": 0,
     }
+    rotation_deg = _stream_rotation_deg(v_stream, fmt)
+    if rotation_deg == 0 and duration >= 1.0:
+        rotation_deg = _infer_content_rotation(video_path, duration)
+    meta_out["rotation_deg"] = int(rotation_deg)
     if cache_key is not None:
         with _ANALYZER_LOCK:
             if len(_PROBE_CACHE) >= 64:
