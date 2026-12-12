@@ -804,14 +804,226 @@ def _motion_scores_from_opencv(
     return scores
 
 
+def _extract_motion_scan(
+    video_path: Path, duration: float, step_sec: float = 0.25, source_start: float = 0.0
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return normalized motion energy plus the raw frame-diff bins used for shot cuts."""
+    raw = _motion_scores_from_ffmpeg(video_path, duration, step_sec, source_start)
+    if raw is None:
+        raw = _motion_scores_from_opencv(video_path, duration, step_sec, source_start)
+    raw = np.asarray(raw, dtype=np.float32)
+    return _normalize_motion_scores(raw), raw
+
+
 def _extract_motion_energy(
     video_path: Path, duration: float, step_sec: float = 0.25, source_start: float = 0.0
 ) -> np.ndarray:
     """Compute per-step visual frame-difference motion for any CPU or GPU machine."""
-    scores = _motion_scores_from_ffmpeg(video_path, duration, step_sec, source_start)
-    if scores is None:
-        scores = _motion_scores_from_opencv(video_path, duration, step_sec, source_start)
-    return _normalize_motion_scores(scores)
+    return _extract_motion_scan(video_path, duration, step_sec, source_start)[0]
+
+
+def _shot_bounds_from_motion(raw_motion: np.ndarray, duration: float, step_sec: float) -> list[tuple[float, float]]:
+    """Split a clip into shots from motion jumps already computed on the 160x90 scan."""
+    n = int(len(raw_motion))
+    if n < 4 or duration < 1.2:
+        return [(0.0, round(duration, 2))]
+    series = raw_motion.astype(np.float64)
+    delta = np.abs(np.diff(series, prepend=series[0]))
+    floor = max(0.012, float(np.median(delta)) * 3.0)
+    thresh = max(floor, float(np.percentile(delta, 88)))
+    min_bins = max(3, int(round(0.75 / max(0.08, step_sec))))
+    cuts = [0]
+    last = 0
+    for i in range(1, n):
+        # Local jump (hard cut or burst start/end), not sustained in-shot motion.
+        if float(delta[i]) >= thresh and (i - last) >= min_bins:
+            cuts.append(i)
+            last = i
+    cuts.append(n)
+    shots: list[tuple[float, float]] = []
+    for a, b in zip(cuts, cuts[1:]):
+        s_sec = round(a * step_sec, 2)
+        e_sec = round(min(duration, b * step_sec), 2)
+        if e_sec - s_sec >= 0.55:
+            # Only stitch a tiny positive gap; touching cut points are separate shots.
+            if shots and 0 < (s_sec - shots[-1][1]) < 0.12:
+                shots[-1] = (shots[-1][0], e_sec)
+            else:
+                shots.append((s_sec, e_sec))
+    if not shots:
+        return [(0.0, round(duration, 2))]
+    if shots[0][0] > 0.2:
+        shots[0] = (0.0, shots[0][1])
+    if duration - shots[-1][1] > 0.2:
+        shots[-1] = (shots[-1][0], round(duration, 2))
+    return shots
+
+
+def _role_shots(
+    shots: list[tuple[float, float]],
+    a_pad: np.ndarray,
+    m_pad: np.ndarray,
+    o_pad: np.ndarray,
+    salience: np.ndarray,
+    step_sec: float,
+) -> list[dict[str, Any]]:
+    """Score each shot and assign a cheap film-grammar role."""
+    n = max(1, len(salience))
+    scored: list[dict[str, Any]] = []
+    for s_sec, e_sec in shots:
+        i0 = max(0, min(n - 1, int(s_sec / step_sec)))
+        i1 = max(i0 + 1, min(n, int(np.ceil(e_sec / step_sec))))
+        # Drop the opening cut sample so a hard cut does not leak into the following shot.
+        j0, j1 = (i0 + 1, i1) if (i1 - i0) >= 3 else (i0, i1)
+        if j1 <= j0:
+            j0, j1 = i0, i1
+        audio = float(np.max(a_pad[j0:j1])) if j1 > j0 else 0.0
+        motion = float(np.max(m_pad[j0:j1])) if j1 > j0 else 0.0
+        onset = float(np.max(o_pad[j0:j1])) if j1 > j0 else 0.0
+        sal = float(np.max(salience[j0:j1])) if j1 > j0 else 0.0
+        scored.append({
+            "start": float(s_sec),
+            "end": float(e_sec),
+            "dur": float(e_sec - s_sec),
+            "audio": audio,
+            "motion": motion,
+            "onset": onset,
+            "sal": sal,
+            "role": "action",
+        })
+    if not scored:
+        return scored
+    peak_cut = float(np.percentile([s["sal"] for s in scored], 68))
+    motion_cut = max(0.05, float(np.percentile([s["motion"] for s in scored], 60)))
+    for sh in scored:
+        lively = sh["motion"] >= motion_cut
+        if sh["motion"] < 0.16 and sh["audio"] < 0.28:
+            sh["role"] = "dead"
+        elif lively:
+            sh["role"] = "peak" if sh["sal"] >= peak_cut * 0.9 else "action"
+        elif sh["audio"] >= 0.48:
+            sh["role"] = "speech"
+        else:
+            sh["role"] = "action"
+    duration = scored[-1]["end"]
+    early = [s for s in scored if s["start"] <= duration * 0.42 and s["role"] != "dead"]
+    if early:
+        est = max(early, key=lambda s: s["dur"] * 0.55 + s["motion"] * 0.45)
+        if est["role"] not in ("peak", "speech"):
+            est["role"] = "establishing"
+    for idx, sh in enumerate(scored):
+        if idx == 0:
+            continue
+        prev = scored[idx - 1]
+        if prev["role"] == "peak" and sh["role"] in ("action",) and sh["motion"] >= 0.28:
+            sh["role"] = "reaction"
+    return scored
+
+
+def _pad_shot(sh: dict[str, Any], duration: float, pad: float = 0.12) -> tuple[float, float]:
+    return max(0.0, round(sh["start"] - pad, 2)), min(duration, round(sh["end"] + pad, 2))
+
+
+def _grammar_windows(
+    trim_mode: str,
+    shots: list[dict[str, Any]],
+    duration: float,
+    step_sec: float,
+    o_pad: np.ndarray,
+) -> list[list[Any]] | None:
+    """Turn scored shots into keep windows using a preset edit grammar (no LLM)."""
+    if not shots or duration < 2.0:
+        return None
+    live = [s for s in shots if s["role"] != "dead"] or list(shots)
+
+    def _spread_pick(cands: list[dict[str, Any]], want: int, min_gap: float) -> list[dict[str, Any]]:
+        ranked = sorted(cands, key=lambda s: -s["sal"])
+        chosen: list[dict[str, Any]] = []
+        for sh in ranked:
+            if any(abs(sh["start"] - c["start"]) < min_gap for c in chosen):
+                continue
+            if any(not (sh["end"] <= c["start"] + 0.12 or sh["start"] >= c["end"] - 0.12) for c in chosen):
+                continue
+            chosen.append(sh)
+            if len(chosen) >= want:
+                break
+        return sorted(chosen, key=lambda s: s["start"])
+
+    if trim_mode in ("gameplay", "sniper"):
+        peaks = [s for s in live if s["role"] in ("peak", "action", "reaction")]
+        if len(peaks) < 2:
+            extras = sorted((s for s in live if s not in peaks and s["role"] != "speech"), key=lambda s: -s["sal"])
+            peaks = peaks + extras[: max(0, 2 - len(peaks))]
+        want = min(5, max(2, int(round(duration / 6.0))))
+        picked = _spread_pick(peaks or live, want, min_gap=max(1.35, duration * 0.12))
+        if len(picked) < 2 and len(live) >= 2:
+            picked = _spread_pick(live, min(3, len(live)), min_gap=1.0)
+        windows: list[list[Any]] = []
+        for sh in picked:
+            s_sec, e_sec = _pad_shot(sh, duration, 0.04)
+            kind = "peak" if sh["role"] in ("peak", "reaction") else "action"
+            windows.append([s_sec, e_sec, sh["sal"], kind])
+        return windows or None
+
+    if trim_mode == "event":
+        keep: list[dict[str, Any]] = []
+        est = next((s for s in live if s["role"] == "establishing"), None)
+        if est is not None:
+            keep.append(est)
+        rest = [s for s in live if s not in keep and s["role"] in ("peak", "reaction", "action")]
+        want = min(6, max(2, int(round(duration / 5.5))))
+        keep.extend(_spread_pick(rest, max(1, want - len(keep)), min_gap=max(1.5, duration * 0.14)))
+        keep = sorted({id(s): s for s in keep}.values(), key=lambda s: s["start"])
+        windows = []
+        for sh in keep:
+            s_sec, e_sec = _pad_shot(sh, duration, 0.10)
+            windows.append([s_sec, e_sec, sh["sal"], sh["role"]])
+        return windows or None
+
+    if trim_mode == "trendy":
+        want = min(7, max(3, int(round(duration / 3.0))))
+        cands = [s for s in live if s["role"] in ("peak", "reaction", "action")] or live
+        picked = _spread_pick(cands, want, min_gap=0.85)
+        windows = []
+        for sh in picked:
+            if sh["dur"] <= 3.05:
+                s_sec, e_sec = _pad_shot(sh, duration, 0.04)
+            else:
+                i0 = max(0, min(len(o_pad) - 1, int(sh["start"] / step_sec)))
+                i1 = max(i0 + 1, min(len(o_pad), int(np.ceil(sh["end"] / step_sec))))
+                rel = int(np.argmax(o_pad[i0:i1])) if i1 > i0 else 0
+                center = (i0 + rel + 0.5) * step_sec
+                s_sec = max(sh["start"], round(center - 0.85, 2))
+                e_sec = min(sh["end"], round(center + 0.85, 2))
+            if e_sec - s_sec >= 0.9:
+                windows.append([s_sec, e_sec, sh["sal"], "trendy"])
+        return windows or None
+
+    if trim_mode == "velocity":
+        n_beats = min(4, max(1, int(round(duration / 5.0))))
+        cands = [s for s in live if s["role"] in ("peak", "action", "reaction")] or live
+        picked = _spread_pick(cands, n_beats, min_gap=max(1.2, duration / max(3.0, n_beats + 1)))
+        if not picked:
+            return None
+        windows = []
+        for z_idx, sh in enumerate(picked):
+            peak_t = (sh["start"] + sh["end"]) * 0.5
+            prev_end = windows[-1][1] if windows else 0.0
+            rush_s = max(sh["start"], prev_end, round(peak_t - 1.5, 2))
+            rush_e = min(duration - 0.45, round(peak_t - 0.28, 2))
+            imp_s = max(rush_e if rush_e - rush_s >= 0.45 else rush_s, round(peak_t - 0.28, 2))
+            imp_e = min(sh["end"], duration - 0.2, round(imp_s + 0.85, 2))
+            exit_s = imp_e
+            exit_e = min(sh["end"], duration, round(exit_s + 1.05, 2))
+            if rush_e - rush_s >= 0.45:
+                windows.append([rush_s, rush_e, f"Rush #{z_idx + 1}", "action", {"speed": 1.75, "trans_out": {"style": "zoomin", "duration": 0.14}}])
+            if imp_e - imp_s >= 0.42:
+                windows.append([imp_s, imp_e, f"Impact #{z_idx + 1}", "peak", {"speed": 0.58, "trans_out": {"style": "flash", "duration": 0.14}}])
+            if exit_e - exit_s >= 0.45:
+                windows.append([exit_s, exit_e, f"Snap #{z_idx + 1}", "action", {"speed": 1.45, "trans_out": {"style": "whoosh", "duration": 0.14}}])
+        return windows or None
+
+    return None
 
 
 def _build_gemini_proxy(video_path: Path, duration: float, source_start: float = 0.0) -> Path | None:
@@ -1085,10 +1297,10 @@ def _analyze_clip_body(
     with ThreadPoolExecutor(max_workers=3) as pool:
         f_cam = pool.submit(detect_facecam_box, video_path, duration, s0)
         f_aud = pool.submit(_audio_features_and_waveform, video_path, int(meta.get("audio_tracks", 1)), duration, step, s0)
-        f_mot = pool.submit(_extract_motion_energy, video_path, duration, step, s0)
+        f_mot = pool.submit(_extract_motion_scan, video_path, duration, step, s0)
         facecam = f_cam.result()
         audio_e, onset_e, waveform = f_aud.result()
-        motion_e = f_mot.result()
+        motion_e, motion_raw = f_mot.result()
 
     emit(74, "Building highlight timeline cuts...")
     n_bins = max(len(audio_e), len(motion_e), len(onset_e))
@@ -1155,8 +1367,17 @@ def _analyze_clip_body(
     baseline = median_filter(smooth_e, size=base_len)
     salience = np.maximum(0.0, smooth_e - baseline * 0.72) + 0.35 * smooth_e
 
+    shot_bounds = _shot_bounds_from_motion(motion_raw, duration, step)
+    scored_shots = _role_shots(shot_bounds, a_pad, m_pad, o_pad, salience, step)
+    used_grammar = False
     windows: list[list[Any]] = []
-    if trim_mode == "velocity" and duration >= 2.0:
+    grammar = _grammar_windows(trim_mode, scored_shots, duration, step, o_pad)
+    if grammar and not (
+        trim_mode in ("gameplay", "sniper") and duration >= 8.0 and len(grammar) < 2
+    ):
+        windows = grammar
+        used_grammar = True
+    elif trim_mode == "velocity" and duration >= 2.0:
         # Velocity Speed-Ramp Montage: slice highlights into Rush (1.75x) -> Impact Peak (0.58x) -> Exit (1.45x)
         n_beats = min(4, max(1, int(round(duration / 5.0))))
         trend_score = 0.40 * o_pad + 0.35 * m_pad + 0.25 * a_pad + 0.20 * salience
@@ -1333,9 +1554,9 @@ def _analyze_clip_body(
             e_sec = min(duration, best_idx * step + min(post_s, 2.0))
             windows = [[s_sec, e_sec, float(salience[best_idx]), "peak"]]
 
-    # Clean merge of touching windows (<0.45s gap) unless explicit speed-ramp sub-segments exist
+    # Clean merge of touching windows (<0.45s gap) unless shot grammar or speed-ramps already spaced them
     has_velocity_meta = any(len(w) >= 5 and isinstance(w[4], dict) and "speed" in w[4] for w in windows)
-    if not has_velocity_meta:
+    if not has_velocity_meta and not used_grammar:
         merged_w: list[list[Any]] = []
         for w in windows:
             if merged_w and w[0] - merged_w[-1][1] <= 0.45:
@@ -1360,8 +1581,21 @@ def _analyze_clip_body(
             for idx, w in enumerate(windows)
         ]
     elif trim_mode == "event":
+        role_label = {
+            "establishing": "Scene",
+            "peak": "Peak",
+            "reaction": "Crowd",
+            "action": "Action",
+            "speech": "Talk",
+            "event": "Scene",
+        }
         labeled = [
-            (w[0], w[1], f"Scene #{idx+1}" if idx % 2 == 0 else f"Crowd #{idx+1}", "peak" if idx == len(windows) // 2 else "action")
+            (
+                w[0],
+                w[1],
+                f"{role_label.get(str(w[3]), 'Scene')} #{idx + 1}",
+                "peak" if str(w[3]) in ("peak", "reaction") else "action",
+            )
             for idx, w in enumerate(windows)
         ]
     else:
@@ -1391,7 +1625,7 @@ def _analyze_clip_body(
         "facecam": facecam,
         "segments": segments,
         "waveform": waveform,
-        "engine": "local_signal",
+        "engine": "local_scene_grammar" if used_grammar else "local_signal",
         "gemini_summary": None,
         "gemini_error": gemini_error,
         "suggested_title": Path(meta["name"]).stem.replace("_", " ").title(),
