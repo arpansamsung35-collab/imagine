@@ -1,0 +1,13 @@
+.venv/
+dist/
+build/
+__pycache__/
+*.py[cod]
+*.log
+Imagine.exe
+bin/ffmpeg.exe
+bin/ffprobe.exe
+installer/MicrosoftEdgeWebview2Setup.exe
+.idea/
+.vscode/
+*.imagine
