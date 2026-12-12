@@ -2104,8 +2104,12 @@
           </div>
 
           <!-- Center Preview Frame -->
-          <div class="flex-1 min-h-[180px] rounded-2xl bg-[#050507] border border-white/15 flex items-center justify-center relative overflow-hidden p-3">
-            <video id="expWsPreviewVideo" class="max-h-full max-w-full rounded-lg object-contain hidden" muted playsinline></video>
+          <div id="expWsPreviewStage" class="flex-1 min-h-[180px] rounded-2xl bg-[#050507] border border-white/15 flex items-center justify-center relative overflow-hidden p-3">
+            <div id="expWsPreviewFrame" class="relative bg-black overflow-hidden rounded-lg border border-white/10 hidden">
+              <div id="expWsPreviewRotator" class="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 overflow-hidden">
+                <video id="expWsPreviewVideo" class="block object-contain" muted playsinline></video>
+              </div>
+            </div>
             <div id="expWsEmptyStage" class="flex flex-col items-center justify-center gap-2 text-center text-zinc-500">
               <svg class="w-10 h-10 opacity-45" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="2" y="4" width="20" height="16" rx="2"/><polygon points="10 9 15 12 10 15 10 9" fill="currentColor"/></svg>
               <div class="text-zinc-300 font-medium">Ready to Export Master Sequence</div>
@@ -2148,6 +2152,17 @@
               <div class="text-zinc-100 font-medium truncate" id="expWsOutSpecs">H.264 MP4 · 1920×1080 · 24 Mbps VBR</div>
               <div class="text-zinc-400 truncate" id="expWsGpuTelemetry">Hardware Encoding · Active GPU Acceleration</div>
             </div>
+          </div>
+
+          <div id="expWsProgress" class="hidden shrink-0 space-y-1">
+            <div class="flex items-center justify-between text-[11px] text-zinc-200">
+              <span id="expWsStep" class="truncate">Preparing export...</span>
+              <span id="expWsPct" class="font-mono shrink-0 ml-2">0%</span>
+            </div>
+            <div class="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
+              <div id="expWsBar" class="h-full bg-sky-400 transition-all duration-300" style="width: 0%"></div>
+            </div>
+            <div id="expWsResults" class="hidden text-[11px] text-zinc-300 space-y-0.5 max-h-16 overflow-y-auto"></div>
           </div>
 
           <!-- Bottom Export Action Footer -->
@@ -3710,6 +3725,29 @@
       return Math.max(0.5, Number(clip?.meta?.duration || 1));
     }
 
+    function clipDisplaySize(clip) {
+      let w = Number(clip?.meta?.width || 1920);
+      let h = Number(clip?.meta?.height || 1080);
+      const rot = Number(clip?.rotationDeg || 0) % 360;
+      if (rot === 90 || rot === 270) [w, h] = [h, w];
+      return { w: Math.max(2, w), h: Math.max(2, h) };
+    }
+
+    function aspectMatchingClip(clip) {
+      const { w, h } = clipDisplaySize(clip);
+      const tall = h / Math.max(1, w);
+      if (tall > 1.45) return '9:16-crop';
+      if (tall > 1.05) return '4:5';
+      if (tall < 0.85) return '16:9';
+      return 'original';
+    }
+
+    function followClipAspect(clip) {
+      if (!clip) return;
+      state.aspect = aspectMatchingClip(clip);
+      if (typeof window.syncAspectResLabel === 'function') window.syncAspectResLabel();
+    }
+
     function sequenceViewBlocks(forceEdited) {
       ensureItemTimes();
       const edited = forceEdited === true ? true : (forceEdited === false ? false : state.timelineView === 'edited');
@@ -5195,6 +5233,224 @@
         ? 'Load a Clip to Export'
         : (n === 0 ? 'Select a Format to Export' : `Auto-Edit & Export ${totalFiles} File${totalFiles > 1 ? 's' : ''}`);
       document.getElementById('btnExportAll').disabled = state.exportBusy || n === 0;
+      if (typeof window.refreshExportWorkspacePlan === 'function') window.refreshExportWorkspacePlan();
+    }
+
+    function exportFileStem(raw) {
+      const name = String(raw || '').trim().replace(/[<>:"/\\|?*]/g, '').replace(/\s+/g, '_');
+      return name.replace(/\.(mp4|mov|mkv)$/i, '') || 'Imagine_Export';
+    }
+
+    function sliceProgramCuts(cuts, a, b) {
+      let cursor = 0;
+      const out = [];
+      (cuts || []).forEach((c) => {
+        const sp = Math.max(0.4, Number(c.speed || 1));
+        const dur = c.black ? Number(c.duration || c.end || 0) : Math.max(0.05, (Number(c.end) - Number(c.start)) / sp);
+        const c0 = cursor;
+        const c1 = cursor + dur;
+        cursor = c1;
+        const lo = Math.max(c0, a);
+        const hi = Math.min(c1, b);
+        if (hi - lo < 0.08) return;
+        if (c.black) {
+          out.push({ ...c, duration: hi - lo, start: 0, end: hi - lo });
+          return;
+        }
+        out.push({
+          ...c,
+          start: Number(c.start) + (lo - c0) * sp,
+          end: Number(c.start) + (hi - c0) * sp,
+        });
+      });
+      return out;
+    }
+
+    function fullSourceExportCuts(clip) {
+      const dur = clipMediaDur(clip);
+      return [{
+        video_path: clip.meta?.path,
+        start: 0,
+        end: dur,
+        speed: 1,
+        rotate_deg: Number(clip.rotationDeg || 0),
+        keep: true,
+        width: clip.meta?.width,
+        height: clip.meta?.height,
+        source_start: Number(clip.meta?.source_start || 0),
+        audio_tracks: Number(clip.meta?.audio_tracks || 0),
+      }];
+    }
+
+    function workspaceExportPlan() {
+      const preset = document.getElementById('expWsPresetSel')?.value || 'high';
+      const codec = document.getElementById('expWsFormatSel')?.value || 'h264';
+      const range = document.getElementById('expWsRangeSel')?.value || 'edited';
+      const scale = document.getElementById('expWsScalingSel')?.value || 'fit';
+      const mbps = Number(document.getElementById('expWsBitrateSlider')?.value || 24);
+      const fileName = exportFileStem(document.getElementById('expWsFileName')?.value);
+      const mediaOn = document.getElementById('expWsDestLocal')?.checked !== false;
+      const presetMap = {
+        high: { id: 'original_edited', aspect: 'original', label: 'Match Source' },
+        reels: { id: 'instagram_reels', aspect: '9:16-crop', label: 'Reels' },
+        '4k': { id: 'youtube_master', aspect: '16:9', label: '4K', w: 3840, h: 2160 },
+        fast: { id: 'youtube_master', aspect: '16:9', label: 'Fast Web' },
+      };
+      const socialMap = {
+        youtube: { id: 'youtube_master', aspect: '16:9', label: 'YouTube' },
+        reels: { id: 'instagram_reels', aspect: '9:16-crop', label: 'IG Reels' },
+        tiktok: { id: 'tiktok_916', aspect: '9:16-crop', label: 'TikTok' },
+        x: { id: 'x_twitter', aspect: '16:9', label: 'X' },
+      };
+      const targets = [];
+      const seen = new Set();
+      const labels = [];
+      const pushTarget = (spec, fromPreset) => {
+        if (!spec || seen.has(spec.id + (fromPreset ? ':preset' : ''))) return;
+        if (seen.has(spec.id) && !fromPreset) return;
+        seen.add(spec.id);
+        const row = { id: spec.id, codec };
+        if (spec.w && spec.h) { row.w = spec.w; row.h = spec.h; }
+        targets.push(row);
+        labels.push(spec.label);
+      };
+      if (mediaOn) pushTarget(presetMap[preset] || presetMap.high, true);
+      document.querySelectorAll('.exp-ws-social').forEach((box) => {
+        if (!box.checked) return;
+        pushTarget(socialMap[box.dataset.expSocial]);
+      });
+      const clip = activeClip();
+      let cuts = null;
+      if (clip && range === 'full') cuts = fullSourceExportCuts(clip);
+      else if (clip && range === 'workarea') {
+        const wr = window.monitorWorkRange || { inPct: 0, outPct: 100 };
+        const span = Number(wr.outPct) - Number(wr.inPct);
+        if (span < 98) {
+          const total = sequenceViewBlocks(true).total;
+          cuts = sliceProgramCuts(flattenSequenceCuts(), (Number(wr.inPct) / 100) * total, (Number(wr.outPct) / 100) * total);
+        }
+      }
+      const aspect = (presetMap[preset] || presetMap.high).aspect;
+      return { targets, labels, codec, range, scale, kbps: Math.round(mbps * 1000), fileName, aspect, mbps };
+    }
+
+    function paintExportWorkspaceStatus(text, kind) {
+      const sum = document.getElementById('expWsFooterSummary');
+      if (!sum) return;
+      sum.textContent = text;
+      sum.className = kind === 'err'
+        ? 'text-[11px] text-rose-300 truncate'
+        : (kind === 'ok' ? 'text-[11px] text-emerald-300 truncate' : 'text-[11px] text-zinc-400 truncate');
+    }
+
+    window.refreshExportWorkspacePlan = function refreshExportWorkspacePlan() {
+      const plan = workspaceExportPlan();
+      const codecLbl = { h264: 'H.264', hevc: 'HEVC', av1: 'AV1', prores: 'ProRes' }[plan.codec] || plan.codec.toUpperCase();
+      let rangeLbl = { edited: 'edited sequence', full: 'full source', workarea: 'in/out work area' }[plan.range] || plan.range;
+      if (plan.range === 'workarea') {
+        const wr = window.monitorWorkRange || { inPct: 0, outPct: 100 };
+        if (Number(wr.outPct) - Number(wr.inPct) >= 98) rangeLbl = 'work area (full sequence until In/Out is marked)';
+      }
+      const scaleLbl = plan.scale === 'fill' ? 'fill' : 'fit';
+      if (!plan.targets.length) {
+        paintExportWorkspaceStatus('Choose Media File or a social preset before exporting.', 'err');
+      } else if (!state.exportBusy) {
+        paintExportWorkspaceStatus(`${plan.labels.join(' + ')} · ${codecLbl} · ${plan.mbps} Mbps · ${rangeLbl} · ${scaleLbl} · ${plan.fileName}.${plan.codec === 'prores' ? 'mov' : 'mp4'}`);
+      }
+      const frameSpec = exportPreviewFrameSpec(plan, activeClip());
+      const tag = document.getElementById('expWsAspectTag');
+      if (tag) tag.textContent = frameSpec.label;
+      layoutExportPreview(frameSpec, plan.scale);
+      return plan;
+    };
+
+    function exportPreviewFrameSpec(plan, clip) {
+      const focus = window.expPreviewFocus || 'media';
+      const socialAspect = { youtube: '16:9', reels: '9:16-crop', tiktok: '9:16-crop', x: '16:9' };
+      let mode = plan.aspect;
+      if (focus !== 'media' && document.querySelector(`.exp-ws-social[data-exp-social="${focus}"]`)?.checked) {
+        mode = socialAspect[focus] || mode;
+      }
+      const sized = focus === 'media' ? plan.targets.find((t) => t.w && t.h) : null;
+      const src = clipDisplaySize(clip);
+      if (sized) return { ratio: sized.w / sized.h, label: `${sized.w} × ${sized.h}` };
+      if (mode === '9:16-crop' || mode === '9:16-split') return { ratio: 9 / 16, label: '1080 × 1920' };
+      if (mode === '4:5') return { ratio: 4 / 5, label: '1080 × 1350' };
+      if (mode === 'original') return { ratio: src.w / src.h, label: `${src.w} × ${src.h}` };
+      return { ratio: 16 / 9, label: '1920 × 1080' };
+    }
+
+    function layoutExportPreview(frameSpec, scale) {
+      const stage = document.getElementById('expWsPreviewStage');
+      const frame = document.getElementById('expWsPreviewFrame');
+      const rotator = document.getElementById('expWsPreviewRotator');
+      const video = document.getElementById('expWsPreviewVideo');
+      const clip = typeof activeClip === 'function' ? activeClip() : null;
+      if (!stage || !frame || !rotator || !video) return;
+      if (!video.getAttribute('src')) {
+        frame.classList.add('hidden');
+        return;
+      }
+      frame.classList.remove('hidden');
+      if (stage.clientWidth < 40 && !frameSpec?._retried) {
+        requestAnimationFrame(() => layoutExportPreview({ ...(frameSpec || {}), _retried: true }, scale));
+        return;
+      }
+      const ratio = Math.max(0.2, Number(frameSpec?.ratio || (16 / 9)));
+      const availW = Math.max(140, stage.clientWidth - 16);
+      const availH = Math.max(140, stage.clientHeight - 16);
+      let boxW = availW;
+      let boxH = boxW / ratio;
+      if (boxH > availH) {
+        boxH = availH;
+        boxW = boxH * ratio;
+      }
+      frame.style.width = `${Math.floor(boxW)}px`;
+      frame.style.height = `${Math.floor(boxH)}px`;
+      const src = clipDisplaySize(clip);
+      const dispRatio = src.w / src.h;
+      const fill = scale === 'fill';
+      const frameRatio = boxW / Math.max(1, boxH);
+      let rotW;
+      let rotH;
+      if (fill ? frameRatio > dispRatio : frameRatio < dispRatio) {
+        rotW = boxW;
+        rotH = boxW / dispRatio;
+      } else {
+        rotH = boxH;
+        rotW = boxH * dispRatio;
+      }
+      rotator.style.width = `${Math.max(2, Math.round(rotW))}px`;
+      rotator.style.height = `${Math.max(2, Math.round(rotH))}px`;
+      const stored = Number(clip?.rotationDeg || 0) % 360;
+      const vw = Number(video.videoWidth || 0);
+      const vh = Number(video.videoHeight || 0);
+      const codedW = Number(clip?.meta?.width || 0);
+      const codedH = Number(clip?.meta?.height || 0);
+      const browserRotated = (stored === 90 || stored === 270) && vw && vh && codedW && codedH && vw === codedH && vh === codedW;
+      const deg = browserRotated ? 0 : stored;
+      video.style.position = 'absolute';
+      video.style.maxWidth = 'none';
+      video.style.maxHeight = 'none';
+      if (!deg) {
+        video.style.width = '100%';
+        video.style.height = '100%';
+        video.style.left = '0';
+        video.style.top = '0';
+        video.style.transform = '';
+      } else if (deg === 180) {
+        video.style.width = '100%';
+        video.style.height = '100%';
+        video.style.left = '50%';
+        video.style.top = '50%';
+        video.style.transform = 'translate(-50%, -50%) rotate(180deg)';
+      } else {
+        video.style.width = `${Math.round(rotH)}px`;
+        video.style.height = `${Math.round(rotW)}px`;
+        video.style.left = '50%';
+        video.style.top = '50%';
+        video.style.transform = `translate(-50%, -50%) rotate(${deg}deg)`;
+      }
     }
 
     function cssPreviewRotationDeg(clip) {
@@ -5227,18 +5483,24 @@
       const pv = document.getElementById('previewVideo');
       if (!pv || !fr) return;
       const isEditedMp4 = state.previewSource === 'edited' && pv.getAttribute('data-preview-kind') === 'edited';
+      pv.style.right = 'auto';
+      pv.style.bottom = 'auto';
+      pv.style.maxWidth = 'none';
+      pv.style.maxHeight = 'none';
       if (isEditedMp4 || deg === 0) {
         pv.style.width = '100%';
         pv.style.height = '100%';
         pv.style.left = '0';
         pv.style.top = '0';
         pv.style.transform = '';
+        pv.style.objectFit = '';
       } else if (deg === 180) {
         pv.style.width = '100%';
         pv.style.height = '100%';
         pv.style.left = '50%';
         pv.style.top = '50%';
         pv.style.transform = 'translate(-50%, -50%) rotate(180deg)';
+        pv.style.objectFit = 'contain';
       } else {
         const cw = fr.clientWidth || 460;
         const ch = fr.clientHeight || 260;
@@ -5247,6 +5509,7 @@
         pv.style.left = '50%';
         pv.style.top = '50%';
         pv.style.transform = `translate(-50%, -50%) rotate(${deg}deg)`;
+        pv.style.objectFit = 'contain';
       }
     }
 
@@ -5486,12 +5749,14 @@
         pip.classList.add('hidden');
       } else {
         if (pv) {
-          pv.classList.toggle('object-contain', isEditedMp4 || state.aspect === 'original');
-          pv.classList.toggle('object-cover', !isEditedMp4 && state.aspect !== 'original');
+          const showWhole = isEditedMp4 || state.aspect === 'original' || origIsVert;
+          pv.classList.toggle('object-contain', showWhole);
+          pv.classList.toggle('object-cover', !showWhole);
         }
         pip.classList.toggle('hidden', !(state.aspect === '9:16-split' && clip?.facecam?.detected));
       }
       requestAnimationFrame(applyPreviewRotation);
+      if (typeof window.syncAspectResLabel === 'function') window.syncAspectResLabel();
 
       document.getElementById('trackBadge').textContent = clip?.meta?.track_label || 'No Clip Loaded';
       const origSec = clip?.meta?.duration || 0;
@@ -5535,6 +5800,7 @@
         syncPreviewBgm();
         setPlayBtnState(false);
       }
+      followClipAspect(clip);
       applyMonitorMedia(clip);
       if (window.__setBotMood) {
         if (clip.gemini_error) {
@@ -7342,28 +7608,50 @@
       return targets;
     }
 
-    async function startBatchExport() {
+    function showWorkspaceExportProgress(active, pctNum, message, kind) {
+      const wrap = document.getElementById('expWsProgress');
+      const bar = document.getElementById('expWsBar');
+      const step = document.getElementById('expWsStep');
+      const pct = document.getElementById('expWsPct');
+      if (wrap) wrap.classList.toggle('hidden', !active);
+      if (bar) {
+        bar.style.width = `${Math.max(0, Math.min(100, Number(pctNum || 0)))}%`;
+        bar.className = kind === 'err'
+          ? 'h-full bg-rose-500 transition-all duration-300'
+          : 'h-full bg-sky-400 transition-all duration-300';
+      }
+      if (step && message) step.textContent = message;
+      if (pct) pct.textContent = kind === 'err' ? 'ERR' : `${Math.round(Number(pctNum || 0))}%`;
+      if (message) paintExportWorkspaceStatus(message, kind === 'err' ? 'err' : undefined);
+    }
+
+    async function startBatchExport(opts = {}) {
+      const fromWs = opts.fromWorkspace === true;
       const clip = activeClip();
       const box = document.getElementById('exportProgressBox');
       const bar = document.getElementById('exportProgressBar');
       const step = document.getElementById('exportStepLabel');
       const pct = document.getElementById('exportPctLabel');
       const resBox = document.getElementById('exportResultsBox');
+      const wsResults = document.getElementById('expWsResults');
       const escHtml = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
       if (!clip) {
         box.classList.remove('hidden');
         step.textContent = 'Load or drop a video clip first using + Feed Clip.';
         pct.textContent = '--';
+        showWorkspaceExportProgress(true, 0, 'Load a clip before exporting.', 'err');
         if (window.__setBotMood) window.__setBotMood('alert', 'Load or drop a video clip first using + Feed Clip!');
         return;
       }
-      const targets = collectExportTargets();
+      const plan = fromWs ? workspaceExportPlan() : null;
+      const targets = plan ? plan.targets : collectExportTargets();
       if (!targets.length) {
         box.classList.remove('hidden');
         step.textContent = 'Check at least one export format in Export tab.';
         pct.textContent = '--';
-        if (window.__setBotMood) window.__setBotMood('alert', 'Please check at least one export format in the Export tab!');
+        showWorkspaceExportProgress(true, 0, 'Choose Media File or a social preset.', 'err');
+        if (window.__setBotMood) window.__setBotMood('alert', 'Choose at least one export destination.');
         return;
       }
 
@@ -7389,10 +7677,30 @@
         resBox.innerHTML =
           `<div class="text-[11px] text-rose-300 break-words leading-snug">${escHtml(msg || 'Export failed.')}</div>` +
           (logFile ? `<div class="text-[10px] font-mono text-zinc-400 break-all">Log: ${escHtml(logFile)}</div>` : '');
+        showWorkspaceExportProgress(true, 100, msg || 'Export failed.', 'err');
+        if (wsResults) {
+          wsResults.classList.remove('hidden');
+          wsResults.innerHTML = `<div class="text-rose-300 break-words">${escHtml(msg || 'Export failed.')}</div>`;
+        }
         if (window.__setBotMood) window.__setBotMood('alert', msg || 'Export failed.');
       };
 
       const payload = buildEditPayload(clip, targets);
+      if (plan) {
+        payload.custom_codec = plan.codec;
+        payload.video_kbps = plan.kbps;
+        payload.output_name = plan.fileName;
+        payload.scale_mode = plan.scale;
+        payload.aspect_mode = plan.aspect;
+        if (plan.cuts && plan.cuts.length) {
+          payload.cuts = plan.cuts;
+          payload.segments = plan.cuts;
+          const lead = plan.cuts.find((c) => c.video_path);
+          if (lead?.video_path) payload.video_path = lead.video_path;
+        }
+      }
+      showWorkspaceExportProgress(true, 5, 'Preparing export...');
+      if (wsResults) { wsResults.classList.add('hidden'); wsResults.innerHTML = ''; }
 
       try {
         const res = await fetch('/api/export', {
@@ -7413,6 +7721,7 @@
             bar.style.width = (job.progress || 0) + '%';
             pct.textContent = (job.progress || 0) + '%';
             step.textContent = job.message || 'Processing...';
+            showWorkspaceExportProgress(true, job.progress || 0, job.message || 'Processing...');
             if (job.status === 'running') {
               setTimeout(poll, 450);
             } else if (job.status === 'done') {
@@ -7426,6 +7735,15 @@
               resBox.innerHTML = job.result.outputs.map(o =>
                 `<div class="flex items-center justify-between gap-2 text-[11px]"><span class="truncate text-zinc-200">${escHtml(o.name)}</span><span class="shrink-0 font-mono text-zinc-100">${escHtml(o.size_mb)} MB · ${escHtml(o.resolution)}</span></div>`
               ).join('') + (job.result.srt_file ? '<div class="text-[11px] text-zinc-300">+ Subtitles (.srt) saved</div>' : '');
+              const doneMsg = `Exported ${job.result.outputs.length} file${job.result.outputs.length === 1 ? '' : 's'} · ${job.result.elapsed_sec}s`;
+              showWorkspaceExportProgress(true, 100, doneMsg, 'ok');
+              paintExportWorkspaceStatus(doneMsg, 'ok');
+              if (wsResults) {
+                wsResults.classList.remove('hidden');
+                wsResults.innerHTML = job.result.outputs.map((o) =>
+                  `<div class="truncate">${escHtml(o.name)} · ${escHtml(o.size_mb)} MB · ${escHtml(o.resolution)}</div>`
+                ).join('');
+              }
             } else {
               showExportError(job.error || job.message || 'Export failed.', job.log_file || '');
             }
@@ -7450,6 +7768,7 @@
       document.getElementById('exportDirLabel').textContent = dirPath;
       const dirIn = document.getElementById('exportDirInput');
       if (dirIn) dirIn.value = dirPath;
+      if (typeof window.syncExportWorkspace === 'function') window.syncExportWorkspace();
     }
 
     async function browseExportDir() {
@@ -7560,16 +7879,18 @@
         return;
       }
       clip.rotationDeg = ((Number(clip.rotationDeg || 0) + 90) % 360);
+      followClipAspect(clip);
       renderAll();
       schedulePreviewRender(500);
       if (window.__setBotMood) window.__setBotMood('happy', `Rotated preview & export orientation to ${clip.rotationDeg}°.`);
     });
-    window.addEventListener('resize', () => {
+        window.addEventListener('resize', () => {
       if (window.__imagineResizeRaf) cancelAnimationFrame(window.__imagineResizeRaf);
       window.__imagineResizeRaf = requestAnimationFrame(() => {
         applyPreviewRotation();
         renderA1WaveformCanvas(activeClip());
         if (typeof renderAll === 'function') renderAll();
+        if (typeof window.refreshExportWorkspacePlan === 'function') window.refreshExportWorkspacePlan();
         if (typeof window.syncTimelineZoomControls === 'function') window.syncTimelineZoomControls();
       });
     });
@@ -8962,7 +9283,7 @@
         const gpuEl = document.getElementById('expWsGpuTelemetry');
 
         const clipDisplayName = clip
-          ? (clip.title || clip.name || clip.filename || (clip.path || clip.source_path || '').split(/[\\/]/).pop() || 'Source Clip')
+          ? (clip.meta?.name || clip.title || clip.name || clip.filename || String(clip.meta?.path || clip.path || clip.source_path || '').split(/[\\/]/).pop() || 'Source Clip')
           : (window.sequenceSpec?.name || 'SEQ 01 - Main');
         if (srcName) srcName.textContent = clipDisplayName;
         if (dirShort) dirShort.textContent = dirText.split(/[\\/]/).slice(-2).join('/');
@@ -8984,14 +9305,34 @@
 
         const spec = window.sequenceSpec || { width: 1920, height: 1080, fps: '60' };
         const mbps = Number(bitSl?.value || 24);
-        const durSec = Number(clip?.duration_sec || srcPv?.duration || 14);
+        const seqDur = (typeof sequenceViewBlocks === 'function') ? Number(sequenceViewBlocks(true).total || 0) : 0;
+        const durSec = Number(seqDur || clip?.meta?.duration || clip?.duration_sec || srcPv?.duration || 14);
         const estMb = Math.max(2, Math.round((mbps * durSec) / 8));
         if (bitVal) bitVal.textContent = `${mbps} Mbps`;
         if (estEl) estEl.textContent = `Est. ~${estMb} MB`;
         const fmtLbl = document.getElementById('expWsFormatSel')?.value?.toUpperCase() || 'H264';
-        if (outEl) outEl.textContent = `${fmtLbl} · ${spec.width}×${spec.height} · ${mbps} Mbps VBR`;
+        const plan = typeof workspaceExportPlan === 'function' ? workspaceExportPlan() : null;
+        let outW = Number(spec.width || 1920);
+        let outH = Number(spec.height || 1080);
+        if (plan) {
+          const sized = plan.targets.find((t) => t.w && t.h);
+          if (sized) { outW = sized.w; outH = sized.h; }
+          else if (plan.aspect === '9:16-crop') { outW = 1080; outH = 1920; }
+          else if (plan.aspect === 'original' && clip) {
+            const rot = Number(clip.rotationDeg || 0) % 360;
+            const w = Number(clip.meta?.width || spec.width || 1920);
+            const h = Number(clip.meta?.height || spec.height || 1080);
+            outW = (rot === 90 || rot === 270) ? h : w;
+            outH = (rot === 90 || rot === 270) ? w : h;
+          } else { outW = 1920; outH = 1080; }
+        }
+        if (outEl) outEl.textContent = `${fmtLbl} · ${outW}×${outH} · ${mbps} Mbps VBR`;
         if (srcSpecs) {
-          srcSpecs.textContent = clip ? `${clipDisplayName} · ${clip.meta?.width || spec.width}×${clip.meta?.height || spec.height} · ${Math.round(clip.meta?.fps || Number(spec.fps) || 60)} fps` : `Sequence ${spec.width}×${spec.height} · ${spec.fps} fps`;
+          const rot = Number(clip?.rotationDeg || 0) % 360;
+          const srcW = Number(clip?.meta?.width || spec.width);
+          const srcH = Number(clip?.meta?.height || spec.height);
+          const shown = (rot === 90 || rot === 270) ? `${srcH}×${srcW}` : `${srcW}×${srcH}`;
+          srcSpecs.textContent = clip ? `${clipDisplayName} · ${shown} · ${Math.round(clip.meta?.fps || Number(spec.fps) || 60)} fps` : `Sequence ${spec.width}×${spec.height} · ${spec.fps} fps`;
         }
         const gpuName = document.getElementById('gpuBadgeName')?.textContent || 'Hardware GPU';
         if (gpuEl) gpuEl.textContent = `Hardware Encoding · ${gpuName}`;
@@ -9009,6 +9350,7 @@
         if (c2 && w2) w2.checked = c2.checked;
         if (c3 && w3) w3.checked = c3.checked;
         if (c4 && w4) w4.checked = c4.checked;
+        if (typeof window.refreshExportWorkspacePlan === 'function') window.refreshExportWorkspacePlan();
       };
 
       // Wire Export Workspace checkboxes back to main Inspector controls
@@ -9019,8 +9361,41 @@
         });
       });
 
-      document.getElementById('expWsBitrateSlider')?.addEventListener('input', window.syncExportWorkspace);
-      document.getElementById('expWsFormatSel')?.addEventListener('change', window.syncExportWorkspace);
+      const refreshExportChoices = () => {
+        if (typeof window.syncExportWorkspace === 'function') window.syncExportWorkspace();
+        else if (typeof window.refreshExportWorkspacePlan === 'function') window.refreshExportWorkspacePlan();
+      };
+      document.getElementById('expWsBitrateSlider')?.addEventListener('input', refreshExportChoices);
+      document.getElementById('expWsFormatSel')?.addEventListener('change', refreshExportChoices);
+      document.getElementById('expWsRangeSel')?.addEventListener('change', refreshExportChoices);
+      document.getElementById('expWsScalingSel')?.addEventListener('change', refreshExportChoices);
+      document.getElementById('expWsFileName')?.addEventListener('input', refreshExportChoices);
+      document.getElementById('expWsDestLocal')?.addEventListener('change', () => {
+        window.expPreviewFocus = 'media';
+        refreshExportChoices();
+      });
+      document.querySelectorAll('.exp-ws-social').forEach((box) => {
+        box.addEventListener('change', () => {
+          window.expPreviewFocus = box.checked ? box.dataset.expSocial : 'media';
+          const row = box.closest('label');
+          if (row) {
+            row.classList.toggle('border-sky-400/50', box.checked);
+            row.classList.toggle('bg-sky-500/10', box.checked);
+          }
+          refreshExportChoices();
+        });
+      });
+      document.getElementById('expWsPresetSel')?.addEventListener('change', (e) => {
+        window.expPreviewFocus = 'media';
+        const presetBitrate = { high: 24, reels: 16, '4k': 45, fast: 8 };
+        const next = presetBitrate[e.target.value];
+        const slider = document.getElementById('expWsBitrateSlider');
+        if (slider && next) slider.value = String(next);
+        refreshExportChoices();
+      });
+      document.getElementById('expWsPreviewVideo')?.addEventListener('loadedmetadata', () => {
+        if (typeof window.refreshExportWorkspacePlan === 'function') window.refreshExportWorkspacePlan();
+      });
       document.getElementById('btnExpWsBackToEdit')?.addEventListener('click', () => {
         if (typeof window.setStudioWorkspace === 'function') window.setStudioWorkspace('edit');
       });
@@ -9028,28 +9403,53 @@
         document.getElementById('btnPickExportDir')?.click();
         setTimeout(window.syncExportWorkspace, 250);
       });
-      document.getElementById('btnExpWsOpenDir')?.addEventListener('click', () => {
-        document.getElementById('btnOpenExports')?.click();
+      document.getElementById('btnExpWsOpenDir')?.addEventListener('click', async () => {
+        try {
+          const res = await fetch('/api/open-exports', { method: 'POST' });
+          if (!res.ok) throw new Error(await res.text());
+          paintExportWorkspaceStatus('Opened the export folder.');
+        } catch (err) {
+          paintExportWorkspaceStatus(`Could not open the export folder: ${err.message || err}`, 'err');
+        }
       });
       document.getElementById('btnExpWsCompare')?.addEventListener('click', () => {
+        if (typeof activeClip === 'function' && !activeClip()) {
+          paintExportWorkspaceStatus('Load a clip before comparing.', 'err');
+          return;
+        }
+        paintExportWorkspaceStatus('Rendering Original vs Edited compare...');
         document.getElementById('btnCompareBeforeExport')?.click();
       });
       document.getElementById('btnExpWsPlay')?.addEventListener('click', () => {
         const v = document.getElementById('expWsPreviewVideo');
+        const btn = document.getElementById('btnExpWsPlay');
         if (!v) return;
-        if (v.paused) v.play().catch(() => {});
-        else v.pause();
+        if (typeof window.syncExportWorkspace === 'function') window.syncExportWorkspace();
+        if (!v.getAttribute('src')) {
+          paintExportWorkspaceStatus('Load a clip before playing the export preview.', 'err');
+          return;
+        }
+        v.muted = false;
+        v.classList.remove('hidden');
+        if (v.paused) {
+          v.play().then(() => {
+            if (btn) btn.textContent = '❚❚ Pause Preview';
+            paintExportWorkspaceStatus('Playing export preview.');
+          }).catch((err) => {
+            paintExportWorkspaceStatus(`Preview could not play: ${err.message || err}`, 'err');
+          });
+        } else {
+          v.pause();
+          if (btn) btn.textContent = '▶ Play Preview';
+          paintExportWorkspaceStatus('Preview paused.');
+        }
+      });
+      document.getElementById('expWsPreviewVideo')?.addEventListener('ended', () => {
+        const btn = document.getElementById('btnExpWsPlay');
+        if (btn) btn.textContent = '▶ Play Preview';
       });
       document.getElementById('btnExpWsRender')?.addEventListener('click', () => {
-        const btnAll = document.getElementById('btnExportAll');
-        if (btnAll && !btnAll.disabled) btnAll.click();
-        else {
-          const sum = document.getElementById('expWsFooterSummary');
-          if (sum) {
-            sum.textContent = '⚠ Load a clip in Import / Edit first before exporting!';
-            sum.className = 'text-[11px] text-amber-300 font-medium truncate';
-          }
-        }
+        if (typeof startBatchExport === 'function') startBatchExport({ fromWorkspace: true });
       });
 
       // Push initial baseline snapshot
@@ -9546,11 +9946,13 @@
       let monOutPct = 100;
       const monWorkBar = document.getElementById('monWorkRangeBar');
       function updateWorkBar() {
+        window.monitorWorkRange = { inPct: monInPct, outPct: monOutPct };
         if (!monWorkBar) return;
         monWorkBar.classList.remove('hidden');
         monWorkBar.style.left = `${monInPct.toFixed(2)}%`;
         monWorkBar.style.width = `${Math.max(2, monOutPct - monInPct).toFixed(2)}%`;
       }
+      window.monitorWorkRange = { inPct: monInPct, outPct: monOutPct };
       document.getElementById('btnMonMarkIn')?.addEventListener('click', () => {
         const d = pv?.duration || 1;
         monInPct = Math.min(monOutPct - 2, ((pv?.currentTime || 0) / d) * 100);

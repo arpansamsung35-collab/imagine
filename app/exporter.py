@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 import time
@@ -542,6 +543,10 @@ def _encoder_args(codec: str, gpu_info: dict[str, Any], target_kbps: int | None,
         base, kind = ["-c:v", "hevc_qsv", "-preset", "4"], "qsv"
     elif codec == "h264" and enc_map.get("h264_qsv"):
         base, kind = ["-c:v", "h264_qsv", "-preset", "4"], "qsv"
+    elif codec in ("prores", "prores_ks", "mov"):
+        return ["-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le"]
+    elif codec == "av1":
+        base, kind = ["-c:v", "libsvtav1", "-preset", "8"], "cpu"
     elif codec == "hevc":
         base, kind = ["-c:v", "libx265", "-preset", "veryfast"], "cpu"
     else:
@@ -577,27 +582,28 @@ def _build_video_filter(
     trendy_grade: bool = False,
     color_grade: dict[str, Any] | None = None,
     work_dir: Path | None = None,
+    scale_mode: str | None = None,
 ) -> tuple[str, str]:
     """Build FFmpeg filter_complex string and output pad name for 16:9 or 9:16 exports."""
     parts: list[str] = []
-    if is_vertical:
-        if aspect_mode == "9:16-split" and facecam.get("detected"):
-            fx, fy, fw, fh = int(facecam["x"]), int(facecam["y"]), int(facecam["w"]), int(facecam["h"])
-            cam_h = int(round(target_h * 0.32))
-            cam_h -= cam_h % 2
-            game_h = target_h - cam_h
-            parts.append(
-                f"[0:v]split=2[vcam_src][vgame_src];"
-                f"[vcam_src]crop={fw}:{fh}:{fx}:{fy},scale={target_w}:{cam_h}:force_original_aspect_ratio=increase,crop={target_w}:{cam_h}[top];"
-                f"[vgame_src]scale={target_w}:{game_h}:force_original_aspect_ratio=increase,crop={target_w}:{game_h}[bot];"
-                f"[top][bot]vstack=inputs=2[base]"
-            )
-        else:
-            # Native edge-to-edge 9:16 crop (no blurred letterbox bars)
-            parts.append(
-                f"[0:v]scale={target_w}:{target_h}:flags=lanczos:force_original_aspect_ratio=increase,"
-                f"crop={target_w}:{target_h}:(iw-{target_w})/2:(ih-{target_h})/2[base]"
-            )
+    mode = str(scale_mode or "").strip().lower()
+    fill = mode == "fill" or (not mode and is_vertical)
+    if is_vertical and aspect_mode == "9:16-split" and facecam.get("detected"):
+        fx, fy, fw, fh = int(facecam["x"]), int(facecam["y"]), int(facecam["w"]), int(facecam["h"])
+        cam_h = int(round(target_h * 0.32))
+        cam_h -= cam_h % 2
+        game_h = target_h - cam_h
+        parts.append(
+            f"[0:v]split=2[vcam_src][vgame_src];"
+            f"[vcam_src]crop={fw}:{fh}:{fx}:{fy},scale={target_w}:{cam_h}:force_original_aspect_ratio=increase,crop={target_w}:{cam_h}[top];"
+            f"[vgame_src]scale={target_w}:{game_h}:force_original_aspect_ratio=increase,crop={target_w}:{game_h}[bot];"
+            f"[top][bot]vstack=inputs=2[base]"
+        )
+    elif fill:
+        parts.append(
+            f"[0:v]scale={target_w}:{target_h}:flags=lanczos:force_original_aspect_ratio=increase,"
+            f"crop={target_w}:{target_h}:(iw-{target_w})/2:(ih-{target_h})/2[base]"
+        )
     else:
         parts.append(
             f"[0:v]scale={target_w}:{target_h}:flags=lanczos:force_original_aspect_ratio=decrease,"
@@ -620,6 +626,29 @@ def _build_video_filter(
 
     parts.append(f"{''.join(chain)}{','.join(ops)}[vout]")
     return ";".join(parts), "[vout]"
+
+
+def _safe_export_stem(raw: str, fallback: str) -> str:
+    text = Path(str(raw or "")).name
+    stem = Path(text).stem if text else ""
+    cleaned = re.sub(r'[<>:"/\\|?*]', "", stem).strip(" .")
+    return cleaned or fallback
+
+
+def _assembly_key_for_scale(
+    is_vertical: bool,
+    aspect_mode: str,
+    keep_original_dims: bool,
+    face_track_mode: str,
+    hdr_tonemap: bool,
+    scale_mode: str,
+) -> tuple[str, float | None]:
+    key, ratio = _target_assembly_key(is_vertical, aspect_mode, keep_original_dims, face_track_mode, hdr_tonemap)
+    if str(scale_mode or "").strip().lower() == "fit" and ratio is not None:
+        ft = str(face_track_mode or "auto").strip().lower()
+        hdr_tag = "_hdr" if hdr_tonemap else ""
+        return (f"native_{ft}{hdr_tag}", None)
+    return key, ratio
 
 
 def _target_assembly_key(
@@ -1140,8 +1169,9 @@ def run_export_pipeline(
     first_spec = SOCIAL_PRESETS.get(str(targets[0]["id"]))
     first_vert = bool(first_spec["vertical"]) if first_spec else (aspect_mode.startswith("9:16") or aspect_mode.startswith("4:5"))
     first_keep_orig = bool(first_spec and first_spec.get("keep_original_dims"))
-    first_key, first_ratio = _target_assembly_key(
-        first_vert, aspect_mode, first_keep_orig, face_track_mode, bool(color_grade.get("hdr_tonemap"))
+    scale_mode = str(job_request.get("scale_mode") or "").strip().lower()
+    first_key, first_ratio = _assembly_key_for_scale(
+        first_vert, aspect_mode, first_keep_orig, face_track_mode, bool(color_grade.get("hdr_tonemap")), scale_mode
     )
 
     # 1. Cut & Join Video Master with Smart Transitions & Active Speaker Framing
@@ -1228,7 +1258,8 @@ def run_export_pipeline(
     )
 
     # Save .SRT alongside exported clips when subtitles exist
-    stem = f"{source_video.stem}_imagine"
+    stem = _safe_export_stem(str(job_request.get("output_name") or ""), f"{source_video.stem}_imagine")
+    custom_output_name = bool(str(job_request.get("output_name") or "").strip())
     srt_out = export_dir / f"{stem}.srt"
     if subs_enabled and sub_entries:
         write_srt_and_ass(sub_entries, srt_out, work_dir / "temp.ass", style=sub_style)
@@ -1242,7 +1273,14 @@ def run_export_pipeline(
     rtx_upscale = bool(job_request.get("rtx_upscale", False))
     rtx_60fps = bool(job_request.get("rtx_60fps", False))
     aspect_mode = str(job_request.get("aspect_mode", "16:9"))
+    scale_mode = str(job_request.get("scale_mode") or "").strip().lower()
     src_fps = float(meta.get("fps") or 60.0)
+    user_kbps: int | None = None
+    try:
+        if job_request.get("video_kbps") not in (None, ""):
+            user_kbps = max(500, int(job_request.get("video_kbps")))
+    except (TypeError, ValueError):
+        user_kbps = None
 
     outputs: list[dict[str, Any]] = []
     total_t = len(targets)
@@ -1304,8 +1342,8 @@ def run_export_pipeline(
             audio_kbps = 96 if target_mb < 14 else 128
             suffix = f"custom_{int(round(float(t_cfg.get('max_mb') or 25)))}MB"
 
-        t_key, t_ratio = _target_assembly_key(
-            is_vertical, aspect_mode if is_vertical else "16:9", keep_orig_dims, face_track_mode, bool(color_grade.get("hdr_tonemap"))
+        t_key, t_ratio = _assembly_key_for_scale(
+            is_vertical, aspect_mode if is_vertical else "16:9", keep_orig_dims, face_track_mode, bool(color_grade.get("hdr_tonemap")), scale_mode
         )
         if t_key not in assembled_cache:
             t_vid, t_dur, t_ts = _assemble_edited_video(
@@ -1326,7 +1364,9 @@ def run_export_pipeline(
         target_edited_video = assembled_cache[t_key][0]
 
         target_kbps: int | None = None
-        if target_mb is not None:
+        if user_kbps:
+            target_kbps = user_kbps
+        if target_mb is not None and not user_kbps:
             budget_kb = target_mb * 8192.0 * 0.90
             target_kbps = max(220, int((budget_kb / max(1.0, edited_dur)) - audio_kbps))
             if out_w == 1080 and out_h == 1350:
@@ -1346,6 +1386,12 @@ def run_export_pipeline(
                     out_w, out_h = 1280, 720
                     out_fps = 60 if target_kbps >= 1500 else 30
 
+        if t_cfg.get("w") and t_cfg.get("h"):
+            out_w, out_h = int(t_cfg["w"]), int(t_cfg["h"])
+            is_vertical = out_h > out_w
+            if out_w >= 3840:
+                suffix = "4k_master"
+
         out_w -= out_w % 2
         out_h -= out_h % 2
 
@@ -1361,7 +1407,11 @@ def run_export_pipeline(
                 play_res_y=out_h,
             )
 
-        out_path = export_dir / f"{stem}_{suffix}.mp4"
+        out_ext = ".mov" if codec in ("prores", "prores_ks", "mov") else ".mp4"
+        if custom_output_name and total_t == 1:
+            out_path = export_dir / f"{stem}{out_ext}"
+        else:
+            out_path = export_dir / f"{stem}_{suffix}{out_ext}"
         fc, v_pad = _build_video_filter(
             target_w=out_w,
             target_h=out_h,
@@ -1376,7 +1426,9 @@ def run_export_pipeline(
             trendy_grade=(edit_preset.strip().lower() == "trendy" or tid == "trendy_edit"),
             color_grade=color_grade,
             work_dir=work_dir,
+            scale_mode=scale_mode or None,
         )
+        mux_flags = [] if out_ext == ".mov" else ["-movflags", "+faststart"]
 
         _run_ffmpeg_with_cpu_fallback(
             lambda active_gpu: [
@@ -1389,7 +1441,7 @@ def run_export_pipeline(
                 "-c:a", "aac",
                 "-b:a", f"{audio_kbps}k",
                 "-max_muxing_queue_size", "2048",
-                "-movflags", "+faststart",
+                *mux_flags,
                 str(out_path),
             ],
             gpu_info,
@@ -1412,7 +1464,7 @@ def run_export_pipeline(
                         "-c:a", "aac",
                         "-b:a", f"{audio_kbps}k",
                         "-max_muxing_queue_size", "2048",
-                        "-movflags", "+faststart",
+                        *mux_flags,
                         str(out_path),
                     ],
                     gpu_info,

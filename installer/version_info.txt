@@ -1,7 +1,7 @@
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 0, 0, 0),
-    prodvers=(1, 0, 0, 0),
+    filevers=(1, 1, 0, 0),
+    prodvers=(1, 1, 0, 0),
     mask=0x3F,
     flags=0x0,
     OS=0x40004,
@@ -17,12 +17,12 @@ VSVersionInfo(
           [
             StringStruct(u'CompanyName', u'Imagine Studio'),
             StringStruct(u'FileDescription', u'Imagine — AI Video Auto-Editor & Exporter'),
-            StringStruct(u'FileVersion', u'1.0.0.0'),
+            StringStruct(u'FileVersion', u'1.1.0.0'),
             StringStruct(u'InternalName', u'Imagine'),
             StringStruct(u'LegalCopyright', u'Copyright (C) 2026 Imagine Studio'),
             StringStruct(u'OriginalFilename', u'Imagine.exe'),
             StringStruct(u'ProductName', u'Imagine AI Video Auto-Editor'),
-            StringStruct(u'ProductVersion', u'1.0.0.0'),
+            StringStruct(u'ProductVersion', u'1.1.0.0'),
           ]
         )
       ]
