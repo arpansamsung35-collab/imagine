@@ -74,12 +74,3 @@ Imagine is designed as a fast, commercial-grade **Windows desktop AI video auto-
 | `Ctrl+K` / `+M` | Split at playhead / Add marker |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / Redo timeline & FX edits |
 | `I` / `O` | Set In / Out points (Pre-Trim & Monitor) |
-
----
-
-## Development & Build Commands
-All build and packaging scripts live in the project root:
-- **Run Dev Server Preview:** `powershell -ExecutionPolicy Bypass -File .\preview_server.ps1`
-- **Build Standalone Folder (`dist\Imagine\Imagine.exe`):** `powershell -ExecutionPolicy Bypass -File .\build_exe.ps1`
-- **Package Installer & Portable ZIP (`dist\Imagine-Setup.exe`, `dist\Imagine-Portable-Win64.zip`):** `powershell -ExecutionPolicy Bypass -File .\build_share_packages.ps1`
-- **Publish a GitHub release people can download from the app:** bump `APP_VERSION` in `app\version.py`, then run `powershell -ExecutionPolicy Bypass -File .\publish_release.ps1`
