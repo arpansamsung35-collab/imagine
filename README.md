@@ -1,5 +1,19 @@
 # Imagine — AI Video Auto-Editor & Studio
 
+Current release: **[1.1.0](https://github.com/arpansamsung35-collab/imagine/releases/tag/v1.1.0)**
+
+Download [Imagine-Setup.exe](https://github.com/arpansamsung35-collab/imagine/releases/download/v1.1.0/Imagine-Setup.exe) for a normal install, or [Imagine-Portable-Win64.zip](https://github.com/arpansamsung35-collab/imagine/releases/download/v1.1.0/Imagine-Portable-Win64.zip) for a portable copy. Existing copies can use Help > Check for Updates.
+
+## What's new in 1.1.0
+
+- **Auto-rotate on import:** Sideways phone footage is turned upright in preview and export. The program monitor follows the clip aspect after that rotation, so a portrait clip opens as `9:16`.
+- **Original preview:** The Original monitor shows the full upright picture, matching the Edited preview.
+- **Import without auto-edit:** Feed Clip can bring videos in as full clips. **Auto Edit** on the preview runs the cut analysis when you want it.
+- **Several clips at once:** Feed Clip can select more than one video. A popup asks whether to disable the pre-export trim, set the trim to auto, or trim each clip by hand.
+- **Timeline tracks:** Video clips sit on separate tracks (`V1`, `V2`, `V3`, and more with **+**). Each clip moves on its own, and gaps stay where you leave them.
+- **Snap, razor, and layer color:** Snap sticks clip edges to other edges and the playhead. The razor is a floating blade that cuts the timeline. Each video track has its own color, and clips show a filmstrip preview.
+- **Export page:** Destination, format, bitrate, filename, range, and scaling are the settings that get encoded. Progress stays on the Export page. Clicking YouTube, Reels, TikTok, or X reframes the export preview.
+
 ## Original Vision
 Imagine is designed as a fast, commercial-grade **Windows desktop AI video auto-editor and exporter** for gameplay highlights, event recaps, interviews, and social clips—without requiring server hosting or paid subscriptions:
 
@@ -22,7 +36,8 @@ Imagine is designed as a fast, commercial-grade **Windows desktop AI video auto-
   - **Monitor & Face Tracking:** **Original** source monitor and **Face Tracking: Off** on startup; 3D AI Bot drawer collapsed at startup.
 
 ### 2. Smart Import, Auto-Trim Presets & Velocity Engine ([`app/analyzer.py`](file:///C:/Users/LGN/.gemini/antigravity/scratch/imagine/app/analyzer.py), [`app/exporter.py`](file:///C:/Users/LGN/.gemini/antigravity/scratch/imagine/app/exporter.py))
-- **Pre-Trim Import Gate:** Select video start/end points before processing long footage, with a live import progress bar.
+- **Import:** Feed Clip can select one or more videos. Clips can be imported as the full range, without running auto-edit. The pre-trim window is still available when you want a start and end before import. Sideways clips are rotated upright on import.
+- **Auto Edit:** The preview has an **Auto Edit** button. Preset changes and Re-scan still reanalyze the clip.
 - **Unified Left Drawer (`Edit Preset` + `Effects & FX`):**
   - **8 Edit Presets:** `Gameplay`, `Funny`, `Chill`, `Event`, `Trendy`, `Interview`, **`Velocity Edit`**, and **`Uncut`**.
   - **32 Real Effects, Overlays & LUT Cards:** Searchable and filterable (`All (32)`, `Overlays`, `Filters`, `FX`, `LUT`) with live preview stage overlays (`Letterbox`, `Vignette`, `90's Cam`, `Light Leak`, `Scanlines`, `Lower Third`).
@@ -34,17 +49,19 @@ Imagine is designed as a fast, commercial-grade **Windows desktop AI video auto-
 - **Interview & Talking Mode:** Keeps continuous speech, cuts dead pauses on the A1 audio profile + optional Whisper `"uh / um"` filler detection, and supports per-cut or global **Face Tracking** (`Off`, `Smart Crop`, `Follow Zoom`, `Auto / Left / Center / Right`).
 
 ### 3. Live Monitor & 6-Track Studio Timeline ([`ui/index.html`](file:///C:/Users/LGN/.gemini/antigravity/scratch/imagine/ui/index.html))
-- **Monitor Transport:** Switch between **Edited** (rendered server sequence preview) and **Original**, rotate (`90°`), flip canvas ratio/resolution (`16:9`, `9:16 Crop`, `4:5`, `Cam 9:16`, `Orig` at `720p`–`4K`), toggle `Before/After` wipe and `Safe Margins (93/80)`, mark In/Out (`{` / `}`), step frames, loop, mute, capture PNG frame snapshot, and view animated **Play / Pause** controls + live equalizer indicator.
-- **6-Track Timeline (`V3`–`A3`):**
-  - `V3` (Captions), `V2` (Active Effect bar), `V1` (Cut blocks with trim handles, speed badges & clickable `+` transition junctions across 25 transition styles), `A1` (mirrored audio waveform), `A2` (draggable BGM offset block), and `A3` (SFX risers).
+- **Monitor Transport:** Switch between **Edited** (rendered server sequence preview) and **Original**, rotate (`90°`), flip canvas ratio/resolution (`16:9`, `9:16 Crop`, `4:5`, `Cam 9:16`, `Orig` at `720p`–`4K`), toggle `Before/After` wipe and `Safe Margins (93/80)`, mark In/Out (`{` / `}`), step frames, loop, mute, capture PNG frame snapshot, and view animated **Play / Pause** controls + live equalizer indicator. After import, the monitor aspect follows the clip. Original shows the full upright picture.
+- **Timeline:**
+  - Video tracks start at `V1`–`V3`. **+** adds another video track. Clips move independently, including across tracks. Same-track clips can leave a gap. A higher track is the picture where clips overlap.
+  - `A1` follows the video. `A2` is the background music track. Caption cues stay on the caption lane.
+  - Each video track has its own color. Clip blocks show a filmstrip preview.
   - **6 Working Rail Tools:**
-    - **Select & Trim (`V`):** Select cuts, tune speed/speaker focus, and drag `V1` edges.
-    - **Razor Split (`C`):** Hover blade guide over `V1` and click anywhere inside a segment to split it.
+    - **Select & Trim (`V`):** Select a clip, tune speed/speaker focus, and drag its edges.
+    - **Razor Split (`C`):** A floating blade follows the pointer. Click to cut the clip under it. Shift cuts every unlocked clip at that time.
     - **Keep / Skip Cut (`X`):** One-click toggle to include/exclude any segment block.
     - **Hand Pan (`H`):** Click-and-drag horizontal scrolling when zoomed in (`100%`–`800%`).
     - **Caption Cue (`T`):** Drop a manual caption cue at any timeline position and open Subtitles Studio.
     - **AI Beat-Sync (`AI`):** Apply rhythmic cut transitions across kept cuts.
-  - **Full History & Sequence Controls:** Undo/Redo (`Ctrl+Z` / `Ctrl+Y`), Snap, Track Lock/Eye/Mute/Solo, Markers (`M`), Sequence Settings, and bottom zoom scroller bar.
+  - **Full History & Sequence Controls:** Undo/Redo (`Ctrl+Z` / `Ctrl+Y`), Snap (`S`), Track Lock/Eye/Mute, Markers (`M`), Sequence Settings, and bottom zoom scroller bar.
 
 ### 4. Color Correction, Audio & Subtitles ([`app/color_engine.py`](file:///C:/Users/LGN/.gemini/antigravity/scratch/imagine/app/color_engine.py), [`app/audio_engine.py`](file:///C:/Users/LGN/.gemini/antigravity/scratch/imagine/app/audio_engine.py), [`app/subtitles.py`](file:///C:/Users/LGN/.gemini/antigravity/scratch/imagine/app/subtitles.py))
 - **Raw & Log Color Studio:** Detects `10-bit Log / HLG / HDR / Camera Raw` metadata, offers `Auto Fix`, `Log → 709`, `HDR → SDR`, interactive **3-Way Color Wheels & RGB Parade Scope**, Vignette/Look Blend sliders, and custom `.cube` LUT support.
@@ -57,15 +74,15 @@ Imagine is designed as a fast, commercial-grade **Windows desktop AI video auto-
 
 ### 6. Compare Window & Multi-Format Hardware Export ([`app/server.py`](file:///C:/Users/LGN/.gemini/antigravity/scratch/imagine/app/server.py), [`app/exporter.py`](file:///C:/Users/LGN/.gemini/antigravity/scratch/imagine/app/exporter.py))
 - **Compare Before Export:** Side-by-side or interactive wipe comparison of **Original** vs **Edited Preview**.
-- **3-Column Export Workspace:** Exports **only** what you select (custom output folder picker, social/master presets, optional raw/compressed codecs, `RTX CAS` / `Upscale` / `60fps` polish options).
+- **3-Column Export Workspace:** Exports the destinations and settings on that page: Media File, YouTube, Reels, TikTok, and X, plus format, bitrate, filename, range, and fit or fill scaling. Progress is shown on the Export page. The export preview reframes when a social destination is selected. Compare, Play Preview, and Open Folder work from that page.
 
 ---
 
 ## Quick Usage & Shortcuts
 1. Launch **`Imagine.exe`** (wait for hardware check → click **Enter Imagine**).
-2. Click **`+ Feed Clip`** (or drag & drop a video) → pick your **Start / End** range → **Import Selected Range**.
-3. Pick an **Edit Preset** (e.g. `Gameplay`, `Interview`, `Velocity Edit`) and optional **Effects & FX** card on the left.
-4. Click **Edited** above the video stage (or tweak tools/transitions on the bottom timeline), then compare via **Compare** and click **Export** (or open the **Export** workspace).
+2. Click **`+ Feed Clip`** (or drag & drop a video). Import the clip as-is, or pick a **Start / End** range. Several files can be selected at once.
+3. Click **Auto Edit** on the preview when you want the cut analysis, then pick an **Edit Preset** (e.g. `Gameplay`, `Interview`, `Velocity Edit`) and optional **Effects & FX** card on the left.
+4. Click **Edited** above the video stage (or move and trim clips on the timeline), then compare via **Compare** and open the **Export** workspace. The Export page settings are what get encoded.
 
 | Shortcut | Action |
 |---|---|
