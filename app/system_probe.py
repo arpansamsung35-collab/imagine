@@ -289,6 +289,14 @@ def get_ai_packs_status(force_refresh: bool = False) -> dict[str, Any]:
     except Exception:
         pass
 
+    local_packs: dict[str, Any] = {}
+    try:
+        from app.local_packs import pack_status
+
+        local_packs = pack_status()
+    except Exception:
+        local_packs = {}
+
     # Check if optional PyTorch cu128 / DeepFilterNet / Demucs AI pack is installed
     ai_py = _pack_venv_python()
     torch_cu_ready = False
@@ -336,14 +344,32 @@ def get_ai_packs_status(force_refresh: bool = False) -> dict[str, Any]:
         "fallback": "Multi-Track + Spectral Focus",
         "label": "CUDA Stem Split Ready" if (demucs_ready and torch_cu_ready) else "Smart Split (Install Demucs Pack)",
     }
+    mp_delegate = str(local_packs.get("mediapipe_delegate") or "cpu")
+    mp_ready = bool(local_packs.get("mediapipe"))
+    scene_ready = bool(local_packs.get("scenedetect"))
+    librosa_ready = bool(local_packs.get("librosa"))
+    local_info = {
+        "installed": scene_ready and librosa_ready and mp_ready,
+        "label": (
+            f"Scene + Beat + Face ({'GPU' if mp_delegate == 'gpu' else 'CPU'})"
+            if (scene_ready or librosa_ready or mp_ready)
+            else "Missing"
+        ),
+        "scenedetect": scene_ready,
+        "librosa": librosa_ready,
+        "mediapipe": mp_ready,
+        "mediapipe_delegate": mp_delegate,
+    }
     result = {
         "ffmpeg_nvenc": {"installed": ffmpeg_ok, "label": "Bundled Core"},
         "whisper_turbo": {"installed": whisper_ready, "label": "Ready (CUDA + CPU)" if whisper_ready else "Missing"},
         "rtx_studio_voice": voice_info,
         "demucs_split": demucs_info,
+        "local_vision": local_info,
         "packs": {
             "rtx_studio_voice": voice_info,
             "demucs_split": demucs_info,
+            "local_vision": local_info,
         },
         "installing": bool(install_state.get("running")),
         "log": install_state.get("error") or install_state.get("message") or "Idle",

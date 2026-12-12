@@ -2357,11 +2357,12 @@
           </div>
           <button id="btnCloseModels" type="button" class="px-3 py-1.5 rounded-lg bg-zinc-900 border border-white/15 text-zinc-100 font-medium hover:bg-zinc-800">Close</button>
         </div>
-        <div id="packsStatusGrid" class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+        <div id="packsStatusGrid" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
           <div class="p-3 rounded-xl glass-card"><div class="font-medium text-zinc-100">FFmpeg + NVENC</div><div class="text-zinc-300 mt-1">Bundled ✓</div></div>
           <div class="p-3 rounded-xl glass-card"><div class="font-medium text-zinc-100">Whisper CUDA</div><div class="text-zinc-300 mt-1">Ready ✓</div></div>
           <div class="p-3 rounded-xl glass-card"><div class="font-medium text-zinc-100">Audio Denoiser</div><div id="packVoiceStatus" class="text-zinc-400 mt-1">Checking...</div></div>
           <div class="p-3 rounded-xl glass-card"><div class="font-medium text-zinc-100">Neural Speech</div><div id="packDemucsStatus" class="text-zinc-400 mt-1">Checking...</div></div>
+          <div class="p-3 rounded-xl glass-card"><div class="font-medium text-zinc-100">Scene + Face + Beat</div><div id="packLocalVisionStatus" class="text-zinc-400 mt-1">Checking...</div></div>
         </div>
         <div class="flex items-center justify-between gap-3 pt-1">
           <span id="packsLogMsg" class="text-zinc-300 truncate">Instant DSP fallback works offline; optional CUDA packs add neural isolation.</span>
@@ -4455,7 +4456,7 @@
         bgm_db: Number(document.getElementById('sliderBgmDb')?.value ?? -14),
         auto_duck: autoDuck,
         aspect_mode: state.aspect,
-        preview_quality: state.perfMode ? 0.25 : Number(document.getElementById('monitorQualSel')?.value || 1.0),
+        preview_quality: Number(document.getElementById('monitorQualSel')?.value || (state.perfMode ? 0.25 : 1.0)),
         rotate_deg: Number(clip.rotationDeg || 0),
         rtx_cas: !!document.getElementById('chkRtxCas')?.checked,
         rtx_upscale: !!document.getElementById('chkRtxUpscale')?.checked,
@@ -6457,8 +6458,14 @@
         const packs = p.packs || {};
         const voiceOk = packs.rtx_studio_voice?.installed;
         const demucsOk = packs.demucs_split?.installed;
+        const localVision = packs.local_vision || {};
         const pv = document.getElementById('packVoiceStatus');
         const pd = document.getElementById('packDemucsStatus');
+        const pl = document.getElementById('packLocalVisionStatus');
+        if (pl) {
+          pl.textContent = localVision.label || 'Missing';
+          pl.className = localVision.installed ? 'text-zinc-200 mt-1' : 'text-amber-300 mt-1';
+        }
         if (pv) {
           pv.textContent = voiceOk ? 'CUDA Installed ✓' : 'Fallback DSP (Installable)';
           pv.className = voiceOk ? 'text-zinc-200 mt-1' : 'text-amber-300 mt-1';
@@ -8180,6 +8187,16 @@
         const val = e.target.value;
         pv.style.transform = val === 'fit' ? '' : `scale(${val})`;
       });
+      document.getElementById('monitorQualSel')?.addEventListener('change', (e) => {
+        const q = Number(e.target.value || 0.25);
+        window.__perfUserPinned = true;
+        if (typeof window.setLowEndPerfMode === 'function') {
+          window.setLowEndPerfMode(q <= 0.25, true);
+        } else if (typeof state !== 'undefined') {
+          state.perfMode = q <= 0.25;
+        }
+        if (typeof schedulePreviewRender === 'function') schedulePreviewRender(250);
+      });
       document.getElementById('btnMonitorWrench')?.addEventListener('click', () => {
         if (typeof window.openSequenceSettings === 'function') window.openSequenceSettings();
       });
@@ -9005,7 +9022,10 @@
           btn.setAttribute('data-tip-title', enabled ? 'Fast Proxy Mode (On)' : 'Standard HQ Preview (Fast Mode Off)');
         }
         const qSel = document.getElementById('monitorQualSel');
-        if (qSel) qSel.value = enabled ? '0.25' : '0.5';
+        if (qSel) {
+          if (enabled) qSel.value = '0.25';
+          else if (qSel.value === '0.25') qSel.value = '0.5';
+        }
         if (!silent && typeof activeClip === 'function' && activeClip() && typeof schedulePreviewRender === 'function') {
           schedulePreviewRender(250);
         }

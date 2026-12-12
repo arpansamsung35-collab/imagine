@@ -21,6 +21,7 @@ except Exception:
 
 from app.color_engine import analyze_raw_color_profile
 from app.gemini_client import analyze_video_highlights
+from app.local_packs import blend_onset, detect_faces_bgr, detect_shot_bounds, pack_status
 from app.paths import get_bundle_root, get_work_dir, resolve_binary
 from app.subtitles import detect_filler_ranges
 
@@ -257,6 +258,15 @@ def _detect_active_speaker_crops(
                     scale = min(1.0, 320.0 / max(1, w0))
                     sw, sh = max(64, int(w0 * scale)), max(48, int(h0 * scale))
                     bgr0 = cv2.resize(f0, (sw, sh))
+                    mp_faces = detect_faces_bgr(bgr0)
+                    for face in mp_faces:
+                        lip_energy = max(0.2, float(face.get("score") or 0.5))
+                        area_bonus = 1.0 + 0.4 * float(face.get("w") or 0.0) * float(face.get("h") or 0.0)
+                        candidates.append((
+                            lip_energy * area_bonus,
+                            float(face["cx"]),
+                            float(face["cy"]),
+                        ))
                     g0 = cv2.cvtColor(bgr0, cv2.COLOR_BGR2GRAY).astype(np.float32)
                     diff_map = np.zeros((sh, sw), dtype=np.float32)
                     for okk, fk in ((ok2, f2), (ok4, f4), (ok1, f1), (ok3, f3)):
@@ -616,6 +626,19 @@ def detect_facecam_box(video_path: Path, duration: float, source_start: float = 
             scale = 640.0 / max(1, w)
             small = cv2.resize(frame, (640, max(1, int(h * scale))))
             gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+            mp_faces = detect_faces_bgr(small)
+            mp_corner = False
+            for face in mp_faces:
+                cx, cy = float(face["cx"]), float(face["cy"])
+                if cx < 0.36 or cx > 0.64 or cy < 0.34 or cy > 0.66:
+                    fw = int(float(face.get("w") or 0.2) * 640)
+                    fh = int(float(face.get("h") or 0.2) * small.shape[0])
+                    fx = int(cx * 640 - fw * 0.5)
+                    fy = int(cy * small.shape[0] - fh * 0.5)
+                    hits.append((int(fx / scale), int(fy / scale), int(fw / scale), int(fh / scale)))
+                    mp_corner = True
+            if mp_corner:
+                continue
             faces = detector.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=4, minSize=(22, 22))
             for (fx, fy, fw, fh) in faces:
                 cx = (fx + fw * 0.5) / 640.0
@@ -697,7 +720,7 @@ def _extract_audio_features(
     onset = np.maximum(0.0, np.diff(rms, prepend=rms[0]))
     op95 = max(1e-4, float(np.percentile(onset, 95)))
     norm_onset = np.clip(onset / op95, 0.0, 1.5).astype(np.float32)
-    return norm_rms, norm_onset
+    return norm_rms, blend_onset(norm_onset, samples, 16000, step_sec)
 
 
 def _normalize_motion_scores(scores: np.ndarray) -> np.ndarray:
@@ -1185,6 +1208,7 @@ def analyze_clip(
         )
         color_profile = f_color.result()
     res["color_profile"] = color_profile
+    res["local_packs"] = pack_status()
     return res
 
 
@@ -1215,7 +1239,7 @@ def _audio_features_and_waveform(
         onset = np.maximum(0.0, np.diff(rms, prepend=rms[0]))
         op95 = max(1e-4, float(np.percentile(onset, 95)))
         norm_onset = np.clip(onset / op95, 0.0, 1.5).astype(np.float32)
-        return norm_rms, norm_onset, waveform
+        return norm_rms, blend_onset(norm_onset, samples, 16000, step_sec), waveform
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         f_feat = pool.submit(_extract_audio_features, video_path, audio_tracks, step_sec, source_start, duration)
@@ -1367,7 +1391,12 @@ def _analyze_clip_body(
     baseline = median_filter(smooth_e, size=base_len)
     salience = np.maximum(0.0, smooth_e - baseline * 0.72) + 0.35 * smooth_e
 
-    shot_bounds = _shot_bounds_from_motion(motion_raw, duration, step)
+    motion_shots = _shot_bounds_from_motion(motion_raw, duration, step)
+    psd_shots = detect_shot_bounds(video_path, duration, s0)
+    if psd_shots and len(psd_shots) >= 2:
+        shot_bounds = psd_shots
+    else:
+        shot_bounds = motion_shots
     scored_shots = _role_shots(shot_bounds, a_pad, m_pad, o_pad, salience, step)
     used_grammar = False
     windows: list[list[Any]] = []

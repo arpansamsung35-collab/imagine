@@ -22,7 +22,15 @@ $Python = Join-Path $Root '.venv\Scripts\python.exe'
   --add-data 'bin;bin' `
   --add-data 'app\update_channel.json;app' `
   --collect-data faster_whisper `
+  --collect-data librosa `
+  --collect-data mediapipe `
+  --collect-data scenedetect `
   --collect-binaries ctranslate2 `
+  --collect-binaries llvmlite `
+  --collect-submodules librosa `
+  --collect-submodules mediapipe `
+  --collect-submodules scenedetect `
+  --collect-submodules numba `
   --collect-all webview `
   --collect-all pythonnet `
   --collect-all clr_loader `
