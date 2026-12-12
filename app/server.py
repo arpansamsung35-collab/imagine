@@ -337,7 +337,25 @@ def api_color_presets():
     return {"defaults": DEFAULT_COLOR_GRADE, "presets": COLOR_PRESETS}
 
 
+def _normalize_picked_paths(result: Any) -> list[str]:
+    if not result:
+        return []
+    if isinstance(result, (str, Path)):
+        return [str(Path(result).resolve())]
+    out: list[str] = []
+    for item in result:
+        if item:
+            out.append(str(Path(str(item)).resolve()))
+    return out
+
+
 def _pick_file_tk(title: str, filetypes: list[tuple[str, str]]) -> str | None:
+    """Open native Windows open-file dialog via tkinter when running outside pywebview."""
+    paths = _pick_files_tk(title, filetypes, allow_multiple=False)
+    return paths[0] if paths else None
+
+
+def _pick_files_tk(title: str, filetypes: list[tuple[str, str]], allow_multiple: bool = True) -> list[str]:
     """Open native Windows open-file dialog via tkinter when running outside pywebview."""
     import tkinter as tk
     from tkinter import filedialog
@@ -346,8 +364,11 @@ def _pick_file_tk(title: str, filetypes: list[tuple[str, str]]) -> str | None:
     try:
         root.withdraw()
         root.attributes("-topmost", True)
+        if allow_multiple:
+            chosen = filedialog.askopenfilenames(title=title, filetypes=filetypes)
+            return _normalize_picked_paths(chosen)
         chosen = filedialog.askopenfilename(title=title, filetypes=filetypes)
-        return str(Path(chosen).resolve()) if chosen else None
+        return _normalize_picked_paths(chosen)
     finally:
         try:
             root.destroy()
@@ -357,30 +378,30 @@ def _pick_file_tk(title: str, filetypes: list[tuple[str, str]]) -> str | None:
 
 @app.post("/api/pick-clip")
 def api_pick_clip():
-    """Open native Windows file dialog to pick a video or raw camera clip without copying large files."""
+    """Open native Windows file dialog to pick one or more video clips without copying large files."""
     if _PYWEBVIEW_WINDOW is not None:
         try:
             import webview
 
             result = _PYWEBVIEW_WINDOW.create_file_dialog(
                 webview.FileDialog.OPEN,
-                allow_multiple=False,
+                allow_multiple=True,
                 file_types=("Video & Raw Camera Files (*.mp4;*.mov;*.mkv;*.mxf;*.mts;*.m2ts;*.webm;*.avi;*.m4v)", "All files (*.*)"),
             )
-            if result and len(result) > 0:
-                return {"supported": True, "path": str(result[0])}
-            return {"supported": True, "path": None}
+            paths = _normalize_picked_paths(result)
+            return {"supported": True, "path": paths[0] if paths else None, "paths": paths}
         except Exception as exc:
             return {"supported": False, "error": str(exc)}
     try:
-        chosen = _pick_file_tk(
-            "Select Video or Gameplay Clip",
+        paths = _pick_files_tk(
+            "Select Video or Gameplay Clips",
             [
                 ("Video & Raw Camera Files", "*.mp4 *.mov *.mkv *.mxf *.mts *.m2ts *.webm *.avi *.m4v"),
                 ("All Files", "*.*"),
             ],
+            allow_multiple=True,
         )
-        return {"supported": True, "path": chosen}
+        return {"supported": True, "path": paths[0] if paths else None, "paths": paths}
     except Exception as exc:
         return {"supported": False, "error": str(exc)}
 

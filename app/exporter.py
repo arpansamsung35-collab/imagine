@@ -164,6 +164,68 @@ def _resolve_seg_crop_cy(seg: dict[str, Any], face_track_mode: str = "auto") -> 
     return 0.45
 
 
+def _job_kept_cuts(job_request: dict[str, Any]) -> list[dict[str, Any]]:
+    """Flatten sequence cuts or legacy single-file segments into encoder-ready kept cuts."""
+    default_path = str(job_request.get("video_path") or "")
+    default_rot = int(job_request.get("rotate_deg") or 0) % 360
+    meta = job_request.get("meta") or {}
+    raw_cuts = job_request.get("cuts")
+    src_list = raw_cuts if isinstance(raw_cuts, list) and raw_cuts else (job_request.get("segments") or [])
+    out: list[dict[str, Any]] = []
+    for raw in src_list:
+        if not raw.get("keep", True):
+            continue
+        if raw.get("black"):
+            dur = max(0.08, float(raw.get("duration") or (float(raw.get("end") or 0) - float(raw.get("start") or 0))))
+            out.append({
+                "keep": True,
+                "black": True,
+                "duration": dur,
+                "start": 0.0,
+                "end": dur,
+                "video_path": "",
+                "speed": 1.0,
+                "rotate_deg": 0,
+                "audio_tracks": 0,
+            })
+            continue
+        item = dict(raw)
+        item["keep"] = True
+        item["video_path"] = str(item.get("video_path") or default_path)
+        if item.get("rotate_deg") is None:
+            item["rotate_deg"] = default_rot
+        if item.get("width") is None:
+            item["width"] = meta.get("width")
+        if item.get("height") is None:
+            item["height"] = meta.get("height")
+        if item.get("source_start") is None:
+            item["source_start"] = float(meta.get("source_start") or 0.0)
+        if item.get("audio_tracks") is None:
+            item["audio_tracks"] = int(meta.get("audio_tracks") or 0)
+        out.append(item)
+    return out
+
+
+def _rotate_ops(rot: int) -> list[str]:
+    rot = int(rot or 0) % 360
+    if rot == 90:
+        return ["transpose=1"]
+    if rot == 180:
+        return ["transpose=2", "transpose=2"]
+    if rot == 270:
+        return ["transpose=2"]
+    return []
+
+
+def _cut_rotated_wh(seg: dict[str, Any], meta: dict[str, Any], rot: int) -> tuple[int, int]:
+    raw_w = int(seg.get("width") or meta.get("width") or 1920)
+    raw_h = int(seg.get("height") or meta.get("height") or 1080)
+    src_w, src_h = (raw_h, raw_w) if rot in (90, 270) else (raw_w, raw_h)
+    src_w -= src_w % 2
+    src_h -= src_h % 2
+    return max(2, src_w), max(2, src_h)
+
+
 def _assemble_edited_video(
     source_video: Path,
     segments: list[dict[str, Any]],
@@ -182,21 +244,17 @@ def _assemble_edited_video(
 ) -> tuple[Path, float, list[float]]:
     """Cut kept segments, normalize rotation/speaker crop, and apply per-cut transitions across all audio streams."""
     work_dir.mkdir(parents=True, exist_ok=True)
-    kept = [s for s in segments if s.get("keep")]
+    kept = [s for s in segments if s.get("keep", True)]
     if not kept:
         raise ValueError("No kept segments selected for export.")
 
     rot = int(rotate_deg or 0) % 360
-    raw_w = int(meta["width"])
-    raw_h = int(meta["height"])
-    src_w, src_h = (raw_h, raw_w) if rot in (90, 270) else (raw_w, raw_h)
-    src_w -= src_w % 2
-    src_h -= src_h % 2
-    rot_ops = (
-        ["transpose=1"]
-        if rot == 90
-        else (["transpose=2", "transpose=2"] if rot == 180 else (["transpose=2"] if rot == 270 else []))
-    )
+    first_rot = int(kept[0].get("rotate_deg") if kept[0].get("rotate_deg") is not None else rot) % 360
+    src_w, src_h = _cut_rotated_wh(kept[0], meta, first_rot)
+    rot_ops = _rotate_ops(first_rot)
+    multi_src = len({str(s.get("video_path") or source_video) for s in kept}) > 1
+    multi_orient = len({int(s.get("rotate_deg") if s.get("rotate_deg") is not None else rot) % 360 for s in kept}) > 1
+    fit_pad = multi_src or multi_orient
 
     ft_mode = str(face_track_mode or "auto").strip().lower()
     if target_crop_ratio is not None and target_crop_ratio > 0:
@@ -226,8 +284,8 @@ def _assemble_edited_video(
     src_fps = float(meta.get("fps") or 60)
     target_fps = 30 if preview_max_edge > 0 else min(60, max(24, int(round(src_fps))))
     audio_tracks = int(meta.get("audio_tracks", 0))
-    has_audio = audio_tracks > 0
-    n_astreams = min(audio_tracks, 2) if has_audio else 1
+    has_audio = audio_tracks > 0 or any(int(s.get("audio_tracks") or 0) > 0 for s in kept)
+    n_astreams = 1 if (multi_src or not has_audio) else min(audio_tracks, 2)
 
     seg_files: list[Path | None] = [None] * len(kept)
     seg_durs: list[float] = [0.0] * len(kept)
@@ -250,6 +308,21 @@ def _assemble_edited_video(
         return chain
 
     def _encode_one_segment(idx: int, seg: dict[str, Any]) -> tuple[int, Path, float]:
+        if seg.get("black"):
+            dur = max(0.08, float(seg.get("duration") or (float(seg.get("end") or 0.2) - float(seg.get("start") or 0))))
+            out_seg = work_dir / f"seg_{idx:03d}.mp4"
+            color = f"color=c=black:s={seg_w}x{seg_h}:r={target_fps}:d={dur:.3f}"
+            def _build_black(active_gpu: dict[str, Any]) -> list[str]:
+                v_enc = _fast_segment_encoder_args(active_gpu, ultrafast=True)
+                return [
+                    "-f", "lavfi", "-i", color,
+                    "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+                    "-t", f"{dur:.3f}", "-map", "0:v:0", "-map", "1:a:0", "-shortest",
+                    *v_enc, "-c:a", "aac", "-b:a", "128k",
+                    str(out_seg),
+                ]
+            _run_ffmpeg_with_cpu_fallback(_build_black, gpu_info)
+            return idx, out_seg, dur
         s_t = float(seg["start"])
         e_t = float(seg["end"])
         src_dur = max(0.18, e_t - s_t)
@@ -257,27 +330,56 @@ def _assemble_edited_video(
         has_speed = abs(speed - 1.0) > 0.02
         dur = max(0.18, src_dur / speed) if has_speed else src_dur
         out_seg = work_dir / f"seg_{idx:03d}.mp4"
+        seg_path = Path(str(seg.get("video_path") or source_video))
+        if not seg_path.is_file():
+            raise FileNotFoundError(f"Clip not found: {seg_path}")
+        seg_rot = int(seg.get("rotate_deg") if seg.get("rotate_deg") is not None else rot) % 360
+        seg_rot_ops = _rotate_ops(seg_rot)
+        cut_w, cut_h = _cut_rotated_wh(seg, meta, seg_rot)
+        cut_offset = float(seg["source_start"] if seg.get("source_start") is not None else src_offset)
+        seg_audio_n = int(seg.get("audio_tracks") if seg.get("audio_tracks") is not None else audio_tracks)
+        seg_has_audio = seg_audio_n > 0
+        map_n_audio = 1 if multi_src else (min(seg_audio_n, n_astreams) if seg_has_audio else 0)
 
         ops = []
         if has_speed:
             ops.append(f"setpts=(PTS-STARTPTS)/{speed:.4f}")
-        ops.extend(rot_ops)
+        ops.extend(seg_rot_ops)
         has_manual_focus = str(seg.get("speaker_focus") or "").strip().lower() in ("left", "right", "center")
+        local_crop_w, local_crop_h = crop_w, crop_h
         if target_crop_ratio is not None and target_crop_ratio > 0:
+            local_crop_h = cut_h
+            local_crop_w = min(cut_w, int(round(local_crop_h * target_crop_ratio)))
+            local_crop_w -= local_crop_w % 2
+            if cut_w < local_crop_w or local_crop_w < 64:
+                local_crop_w = cut_w
+                local_crop_h = min(cut_h, int(round(local_crop_w / target_crop_ratio)))
+                local_crop_h -= local_crop_h % 2
             seg_cx = _resolve_seg_crop_cx(seg, ft_mode)
-            crop_x = int(round(seg_cx * src_w - crop_w / 2.0))
-            crop_x = max(0, min(src_w - crop_w, crop_x))
-            crop_y = max(0, (src_h - crop_h) // 2)
-            ops.append(f"crop={crop_w}:{crop_h}:{crop_x}:{crop_y}")
+            crop_x = int(round(seg_cx * cut_w - local_crop_w / 2.0))
+            crop_x = max(0, min(cut_w - local_crop_w, crop_x))
+            crop_y = max(0, (cut_h - local_crop_h) // 2)
+            ops.append(f"crop={local_crop_w}:{local_crop_h}:{crop_x}:{crop_y}")
         elif ft_mode == "zoom" and (crop_w < src_w or crop_h < src_h) and (has_manual_focus or seg.get("crop_cx") is not None):
+            z_w = max(64, int(round(cut_w * 0.78)) & ~1)
+            z_h = max(64, int(round(cut_h * 0.78)) & ~1)
             seg_cx = _resolve_seg_crop_cx(seg, ft_mode)
             seg_cy = _resolve_seg_crop_cy(seg, ft_mode)
-            crop_x = int(round(seg_cx * src_w - crop_w / 2.0))
-            crop_x = max(0, min(src_w - crop_w, crop_x))
-            crop_y = int(round(seg_cy * src_h - crop_h / 2.0))
-            crop_y = max(0, min(src_h - crop_h, crop_y))
-            ops.append(f"crop={crop_w}:{crop_h}:{crop_x}:{crop_y}")
-        ops.extend([f"scale={seg_w}:{seg_h}:flags=bilinear" if ultrafast else f"scale={seg_w}:{seg_h}:flags=lanczos", f"fps={target_fps}"])
+            crop_x = int(round(seg_cx * cut_w - z_w / 2.0))
+            crop_x = max(0, min(cut_w - z_w, crop_x))
+            crop_y = int(round(seg_cy * cut_h - z_h / 2.0))
+            crop_y = max(0, min(cut_h - z_h, crop_y))
+            ops.append(f"crop={z_w}:{z_h}:{crop_x}:{crop_y}")
+        scale_flags = "bilinear" if ultrafast else "lanczos"
+        if fit_pad:
+            ops.extend([
+                f"scale={seg_w}:{seg_h}:force_original_aspect_ratio=decrease:flags={scale_flags}",
+                f"pad={seg_w}:{seg_h}:(ow-iw)/2:(oh-ih)/2",
+                "setsar=1",
+                f"fps={target_fps}",
+            ])
+        else:
+            ops.extend([f"scale={seg_w}:{seg_h}:flags={scale_flags}", f"fps={target_fps}"])
         if hdr_tonemap:
             ops.extend(hdr_tonemap_filter_ops(str(meta.get("color_transfer") or "")))
         else:
@@ -287,12 +389,12 @@ def _assemble_edited_video(
         def _build_seg_cmd(active_gpu: dict[str, Any]) -> list[str]:
             v_enc = _fast_segment_encoder_args(active_gpu, ultrafast=ultrafast)
             if has_speed:
-                cmd = ["-noautorotate", "-ss", f"{(src_offset + s_t):.3f}", "-t", f"{src_dur:.3f}", "-i", str(source_video), "-vf", vf, *v_enc]
+                cmd = ["-noautorotate", "-ss", f"{(cut_offset + s_t):.3f}", "-t", f"{src_dur:.3f}", "-i", str(seg_path), "-vf", vf, *v_enc]
             else:
-                cmd = ["-noautorotate", "-ss", f"{(src_offset + s_t):.3f}", "-i", str(source_video), "-t", f"{src_dur:.3f}", "-vf", vf, *v_enc]
-            if has_audio:
+                cmd = ["-noautorotate", "-ss", f"{(cut_offset + s_t):.3f}", "-i", str(seg_path), "-t", f"{src_dur:.3f}", "-vf", vf, *v_enc]
+            if seg_has_audio and map_n_audio > 0:
                 cmd.extend(["-map", "0:v:0"])
-                for k in range(n_astreams):
+                for k in range(map_n_audio):
                     cmd.extend(["-map", f"0:a:{k}"])
                 af_parts: list[str] = []
                 if has_speed:
@@ -331,7 +433,8 @@ def _assemble_edited_video(
     def_style = trans_style if (transitions_enabled and trans_style in XFADE_TRANSITIONS) else "hard"
     junctions: list[dict[str, Any]] = []
     for idx in range(1, len(ready_files)):
-        gap = float(kept[idx]["start"]) - float(kept[idx - 1]["end"])
+        same_src = str(kept[idx].get("video_path") or source_video) == str(kept[idx - 1].get("video_path") or source_video)
+        gap = (float(kept[idx]["start"]) - float(kept[idx - 1]["end"])) if same_src else 0.0
         override = kept[idx - 1].get("trans_out")
         style_key = ""
         dur_override: float | None = None
@@ -572,16 +675,16 @@ def render_preview_draft(
         if progress_cb:
             progress_cb(pct, msg)
 
-    source_video = Path(job_request["video_path"])
+    kept = _job_kept_cuts(job_request)
+    if not kept:
+        raise ValueError("Keep at least 1 timeline clip to render Edited Preview.")
+    source_video = next((Path(str(c.get("video_path") or "")) for c in kept if not c.get("black") and Path(str(c.get("video_path") or "")).is_file()), Path(str(job_request.get("video_path") or "")))
     if not source_video.is_file():
         raise FileNotFoundError(f"Clip not found: {source_video}")
 
-    meta = job_request["meta"]
+    meta = job_request.get("meta") or {}
     facecam = job_request.get("facecam") or {"detected": False}
-    segments = job_request["segments"]
-    kept = [s for s in segments if s.get("keep")]
-    if not kept:
-        raise ValueError("Keep at least 1 timeline clip to render Edited Preview.")
+    segments = kept
 
     st = source_video.stat()
     aspect_mode = str(job_request.get("aspect_mode", "16:9"))
@@ -614,8 +717,8 @@ def render_preview_draft(
     target_preview_fps = 24 if is_low_end else 30
 
     hash_state = {
-        "v": 7,
-        "file": str(source_video),
+        "v": 8,
+        "file": "|".join(str(s.get("video_path") or source_video) for s in kept),
         "pq": round(preview_q, 2),
         "le": is_low_end,
         "mtime": st.st_mtime_ns,
@@ -629,9 +732,11 @@ def render_preview_draft(
         "cg": color_grade_hash_dict(color_grade),
         "segs": [
             {
+                "p": str(s.get("video_path") or source_video),
                 "s": round(float(s["start"]), 2),
                 "e": round(float(s["end"]), 2),
                 "sp": round(float(s.get("speed") or 1.0), 2),
+                "rot": int(s.get("rotate_deg") if s.get("rotate_deg") is not None else rotate_deg) % 360,
                 "t": s.get("trans_out"),
                 "cx": s.get("crop_cx"),
                 "sf": s.get("speaker_focus"),
@@ -704,8 +809,8 @@ def render_preview_draft(
         stage_dir = previews_dir / "_stage_cache"
         stage_dir.mkdir(parents=True, exist_ok=True)
         asm_state = {
-            "v": 2,
-            "file": str(source_video),
+            "v": 3,
+            "file": "|".join(str(s.get("video_path") or source_video) for s in kept),
             "mtime": st.st_mtime_ns,
             "size": st.st_size,
             "src_s": round(float(meta.get("source_start") or 0.0), 3),
@@ -722,8 +827,10 @@ def render_preview_draft(
             "tr_st": trans_style,
             "segs": [
                 {
+                    "p": str(s.get("video_path") or source_video),
                     "s": round(float(s["start"]), 2),
                     "e": round(float(s["end"]), 2),
+                    "rot": int(s.get("rotate_deg") if s.get("rotate_deg") is not None else rotate_deg) % 360,
                     "t": s.get("trans_out"),
                     "cx": s.get("crop_cx"),
                     "cy": s.get("crop_cy"),
@@ -996,7 +1103,10 @@ def run_export_pipeline(
 ) -> dict[str, Any]:
     """Execute end-to-end auto-trim, audio cleanup, BGM mix, Whisper subtitles, and batch exports."""
     t_start = time.time()
-    source_video = Path(job_request["video_path"])
+    kept_cuts = _job_kept_cuts(job_request)
+    if not kept_cuts:
+        raise ValueError("No kept segments selected for export.")
+    source_video = next((Path(str(c.get("video_path") or "")) for c in kept_cuts if not c.get("black") and Path(str(c.get("video_path") or "")).is_file()), Path(str(job_request.get("video_path") or "")))
     if not source_video.is_file():
         raise FileNotFoundError(f"Clip not found: {source_video}")
 
@@ -1011,9 +1121,9 @@ def run_export_pipeline(
     work_dir = get_work_dir() / f"job_{int(time.time())}"
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    meta = job_request["meta"]
+    meta = job_request.get("meta") or {}
     facecam = job_request.get("facecam") or {"detected": False}
-    segments = job_request["segments"]
+    segments = kept_cuts
     gpu_info = detect_gpu_and_nvenc()
     edit_preset = str(job_request.get("preset", ""))
     rotate_deg = int(job_request.get("rotate_deg") or 0) % 360
